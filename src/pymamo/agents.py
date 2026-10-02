@@ -4,6 +4,16 @@ import dataclasses
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 
+import dags
+
+from pymamo.agent_solvers import (
+    EGM,
+    INVERSE_MARGINAL_UTILITY,
+    MARGINAL_UTILITY,
+    GridSearch,
+    LiquidMargin,
+    Solver,
+)
 from pymamo.grids import Grid, IrregSpacedGrid, LinSpacedGrid, LogSpacedGrid
 from pymamo.processes import Process, RouwenhorstAR1Process
 from pymamo.taste_shocks import ExtremeValueTasteShocks
@@ -25,16 +35,19 @@ class Agents:
     defines a function of that name (e.g. depending on a state).
 
     Current restrictions: exactly one endogenous state, which has a grid and a
-    transition; any number of exogenous states, which are discretized processes;
-    one or more actions, each with a grid, chosen subject to taste shocks.
+    transition; any number of exogenous states, which are discretized processes.
+    With `GridSearch` (the default), one or more actions, each with a grid,
+    chosen subject to taste shocks; with `EGM`, one consumption action described
+    by `liquid` and no taste shocks.
 
     """
 
     states: Mapping[str, Grid | Process]
     """Endogenous state (a grid) and exogenous states (discretized processes)."""
 
-    actions: Mapping[str, Grid]
-    """Choices; every combination of grid points is a discrete alternative."""
+    actions: Mapping[str, Grid | None]
+    """Choices. Grid search treats every combination of grid points as a discrete
+    alternative; EGM needs no grid for its consumption action."""
 
     functions: Mapping[str, Callable]
     """Must include `utility`; may define any helper quantities."""
@@ -52,8 +65,14 @@ class Agents:
     and `distribution`, the joint distribution over states and choices, so that
     e.g. `jnp.sum(next_assets * distribution)` is aggregate savings."""
 
-    taste_shocks: ExtremeValueTasteShocks
-    """Required: they make choices, and hence the linearization, smooth."""
+    taste_shocks: ExtremeValueTasteShocks | None = None
+    """Required by grid search: they make choices, and hence the linearization,
+    smooth. Not supported by EGM yet."""
+
+    liquid: LiquidMargin | None = None
+    """Roles of the consumption-savings margin; required by EGM."""
+
+    solver: Solver = dataclasses.field(default_factory=GridSearch)
 
     def __post_init__(self) -> None:
         for field in (
@@ -80,6 +99,10 @@ class Agents:
 
 def _validate(agents: Agents) -> None:
     errors = _structure_errors(agents) + _name_errors(agents)
+    if isinstance(agents.solver, EGM):
+        errors += _egm_errors(agents)
+    else:
+        errors += _grid_search_errors(agents)
     if errors:
         raise ValueError("Invalid Agents:\n  " + "\n  ".join(errors))
 
@@ -111,11 +134,6 @@ def _structure_errors(agents: Agents) -> list[str]:
         )
     if not agents.actions:
         errors.append("At least one action is required.")
-    bad_actions = [
-        n for n, g in agents.actions.items() if not isinstance(g, _GRID_TYPES)
-    ]
-    if bad_actions:
-        errors.append(f"Actions {bad_actions} need a grid.")
     if "utility" not in agents.functions:
         errors.append("functions must include 'utility'.")
     return errors
@@ -131,3 +149,107 @@ def _name_errors(agents: Agents) -> list[str]:
     names.setdefault("distribution", []).append("reserved")
     clashes = {n: k for n, k in names.items() if len(k) > 1}
     return [f"Names are defined more than once: {clashes}."] if clashes else []
+
+
+def _grid_search_errors(agents: Agents) -> list[str]:
+    errors = []
+    if agents.taste_shocks is None:
+        errors.append(
+            "Grid search needs taste_shocks: they make the choices smooth, as "
+            "linearization requires."
+        )
+    bad_actions = [
+        n for n, g in agents.actions.items() if not isinstance(g, _GRID_TYPES)
+    ]
+    if bad_actions:
+        errors.append(f"Actions {bad_actions} need a grid for grid search.")
+    if INVERSE_MARGINAL_UTILITY in agents.functions:
+        errors.append(f"{INVERSE_MARGINAL_UTILITY!r} is only used by EGM.")
+    return errors
+
+
+def _egm_errors(agents: Agents) -> list[str]:
+    liquid = agents.liquid
+    if liquid is None:
+        return ["EGM needs liquid=pm.LiquidMargin(...)."]
+    errors = []
+    if agents.taste_shocks is not None:
+        errors.append("EGM does not support taste shocks yet.")
+    if agents.constraints:
+        errors.append(
+            "EGM does not support constraints; the lowest point of the savings "
+            "grid is the borrowing limit."
+        )
+    if set(agents.actions) != {liquid.action}:
+        errors.append(
+            f"EGM needs exactly one action, {liquid.action!r}; got "
+            f"{sorted(agents.actions)}."
+        )
+    if liquid.state not in agents.state_transitions:
+        errors.append(
+            f"The liquid state {liquid.state!r} must be the endogenous state."
+        )
+    if "discount_factor" in agents.functions:
+        errors.append("EGM does not support a discount_factor function yet.")
+    missing = [
+        n
+        for n in (liquid.resources, liquid.post_decision_state)
+        if n not in agents.functions
+    ]
+    if missing:
+        return [*errors, f"liquid names functions {missing} that are not defined."]
+    return errors + _egm_dependency_errors(agents, liquid)
+
+
+def _egm_dependency_errors(agents: Agents, liquid: LiquidMargin) -> list[str]:
+    errors = []
+    functions = {
+        k: v for k, v in agents.functions.items() if k != INVERSE_MARGINAL_UTILITY
+    }
+    post_args = set(dags.get_free_arguments(functions[liquid.post_decision_state]))
+    if post_args != {liquid.resources, liquid.action}:
+        errors.append(
+            f"{liquid.post_decision_state!r} must be a function of "
+            f"{liquid.resources!r} and {liquid.action!r} only, got {sorted(post_args)}."
+        )
+    else:
+        value = functions[liquid.post_decision_state](
+            **{liquid.resources: 1.3, liquid.action: 0.4}
+        )
+        if abs(float(value) - 0.9) > 1e-12:  # noqa: PLR2004
+            errors.append(
+                f"{liquid.post_decision_state!r} must equal {liquid.resources} - "
+                f"{liquid.action}."
+            )
+    own = {*agents.states, *agents.actions}
+    transition = agents.state_transitions.get(liquid.state, _none)
+    used = (own | set(functions)) & set(dags.get_free_arguments(transition))
+    if used - {liquid.post_decision_state}:
+        errors.append(
+            f"The transition of {liquid.state!r} may depend on "
+            f"{liquid.post_decision_state!r} only among the agent's variables, got "
+            f"{sorted(used)}."
+        )
+    utility = dags.concatenate_functions(functions, targets="utility")
+    if liquid.state in dags.get_free_arguments(utility):
+        errors.append(
+            "With EGM, utility may not depend on the endogenous state "
+            f"{liquid.state!r}."
+        )
+    inverse = agents.functions.get(INVERSE_MARGINAL_UTILITY)
+    if inverse is not None:
+        args = set(dags.get_free_arguments(inverse))
+        if MARGINAL_UTILITY not in args:
+            errors.append(
+                f"{INVERSE_MARGINAL_UTILITY!r} needs the argument {MARGINAL_UTILITY!r}."
+            )
+        if args & ({liquid.state, liquid.action} | set(functions)):
+            errors.append(
+                f"{INVERSE_MARGINAL_UTILITY!r} may depend on exogenous states and "
+                "parameters only, besides the marginal utility."
+            )
+    return errors
+
+
+def _none() -> None:
+    return None

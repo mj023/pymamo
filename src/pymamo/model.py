@@ -16,7 +16,8 @@ Timing and notation:
   conditions may use leads: `next_<name>` is next period's value of a variable.
 
 The variable vector x_t stacks the states, the unknowns, the variables used as
-leads, and for each agent block its value function on the grid and its
+leads, and for each agent block its backward variable on the grid (the value
+function for grid search, the marginal value for EGM) and its
 distribution without the last cell (it equals one minus the rest), which removes
 the unit root of mass conservation. Entries are stored when they are determined
 (end-of-period timing, as in Dynare): endogenous states and distributions hold
@@ -37,6 +38,7 @@ import numpy as np
 from jax import Array
 
 from pymamo._agents import AgentGrid, AgentKernel, AgentPeriod
+from pymamo._egm import EGMGrid, EGMKernel
 from pymamo._params import Params
 from pymamo._structure import AGENT_INPUTS, analyze, period_graph
 from pymamo.agents import Agents
@@ -53,16 +55,21 @@ class SteadyStateError(PymamoError):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class AgentSteadyState:
-    value_function: Array
-    """Value function, shape (n_a, n_z)."""
+    backward: Array
+    """The block's backward variable, shape (n_a, n_z): the value function
+    (grid search) or the marginal value of the endogenous state (EGM)."""
 
     distribution: Array
     """Distribution over agent states, shape (n_a, n_z)."""
 
-    choice_probabilities: Array
-    """Shape (n_a, n_z, n_choices)."""
+    choices: dict[str, Array]
+    """Agent variables: per (state, choice) for grid search, shape
+    (n_a, n_z, n_choices); at the optimal choice for EGM, shape (n_a, n_z)."""
 
-    grid: AgentGrid
+    choice_probabilities: Array | None
+    """Shape (n_a, n_z, n_choices); None for EGM."""
+
+    grid: AgentGrid | EGMGrid
 
 
 @jax.tree_util.register_dataclass
@@ -80,7 +87,7 @@ class SteadyState:
 class _AgentOutcome(NamedTuple):
     period: AgentPeriod
     aggregates: dict[str, Array]
-    value_function: Array | None = None
+    backward: Array | None = None
     distribution: Array | None = None
     vfi_converged: Array | None = None
     distribution_converged: Array | None = None
@@ -159,8 +166,9 @@ class Model:
             initial_guess: Starting values of the endogenous states and unknowns
                 (default 0).
             tol: Maximum absolute residual of the aggregate conditions.
-            vfi_tol: Convergence tolerance of the agents' value functions,
-                max |T(V) - V|.
+            vfi_tol: Convergence tolerance of the agents' backward variables:
+                max |T(V) - V| for grid search, the largest change of the
+                marginal value relative to 1 + its size for EGM.
             distribution_tol: Convergence tolerance of the distributions.
             max_iter: Maximum number of Newton steps on the aggregates.
 
@@ -178,7 +186,7 @@ class Model:
         x0 = jnp.asarray([float(guess.get(n, 0.0)) for n in searched])
         initial = {
             b: {
-                "V": jnp.zeros(g.shape),
+                "V": self._structure.kernels[b].initial_backward(g),
                 "D": jnp.full(g.shape, 1.0 / g.shape[0] / g.shape[1]),
             }
             for b, g in grids.items()
@@ -199,8 +207,9 @@ class Model:
         values = out["values"]
         agents = {
             b: AgentSteadyState(
-                value_function=out["V"][b],
+                backward=out["V"][b],
                 distribution=out["D"][b],
+                choices=out["choices"][b],
                 choice_probabilities=out["probabilities"][b],
                 grid=grids[b],
             )
@@ -210,9 +219,7 @@ class Model:
             [
                 jnp.asarray([values[n] for n in self._structure.stored]).reshape(-1),
                 *(
-                    jnp.concatenate(
-                        [a.value_function.ravel(), a.distribution.ravel()[:-1]]
-                    )
+                    jnp.concatenate([a.backward.ravel(), a.distribution.ravel()[:-1]])
                     for a in agents.values()
                 ),
             ]
@@ -231,6 +238,13 @@ class Model:
         the beginning of t+1, which is determined at t.
 
         """
+        egm = [
+            b for b, k in self._structure.kernels.items() if isinstance(k, EGMKernel)
+        ]
+        if egm:
+            raise NotImplementedError(
+                f"Linearizing agent blocks solved by EGM ({egm}) is not supported yet."
+            )
         model_params, block_params = self._structure.params.resolve(params)
         structure = self._structure
         grids = {b: a.grid for b, a in steady_state.agents.items()}
@@ -287,7 +301,7 @@ class Model:
             agent_rows = []
             for block, kernel in structure.kernels.items():
                 period = outcomes[block].period
-                agent_rows.append((V[block] - period.value_function).ravel())
+                agent_rows.append((V[block] - period.backward).ravel())
                 forward = kernel.forward(grids[block], period, D_now[block])
                 agent_rows.append((D_next[block] - forward).ravel()[:-1])
             return jnp.concatenate(
@@ -317,7 +331,8 @@ class Model:
         for block, agents in steady_state.agents.items():
             n_a, n_z = agents.grid.shape
             cells = [f"{i},{j}" for i in range(n_a) for j in range(n_z)]
-            names += [f"{block}.V[{c}]" for c in cells]
+            backward = structure.kernels[block].backward_name
+            names += [f"{block}.{backward}[{c}]" for c in cells]
             names += [f"{block}.next_distribution[{c}]" for c in cells[:-1]]
         return linearize(
             self.residual_function(params, steady_state),
@@ -470,7 +485,8 @@ class Model:
                 -1
             ),
             "values": ns,
-            "V": {b: o.value_function for b, o in outcomes.items()},
+            "V": {b: o.backward for b, o in outcomes.items()},
+            "choices": {b: o.period.choices for b, o in outcomes.items()},
             "D": {b: o.distribution for b, o in outcomes.items()},
             "probabilities": {b: o.period.probabilities for b, o in outcomes.items()},
             "vfi_converged": {b: o.vfi_converged for b, o in outcomes.items()},
@@ -484,14 +500,12 @@ class Model:
         for block in self.agents:
             if not bool(jnp.all(jnp.isfinite(out["V"][block]))):
                 problems.append(
-                    f"the value function of {block!r} is not finite: some states "
+                    f"the backward variable of {block!r} is not finite: some states "
                     "have no feasible choice (check the constraints and the action "
                     "grids)"
                 )
             if not bool(out["vfi_converged"][block]):
-                problems.append(
-                    f"value function iteration of {block!r} did not converge"
-                )
+                problems.append(f"the backward solve of {block!r} did not converge")
             if not bool(out["distribution_converged"][block]):
                 problems.append(f"the distribution of {block!r} did not converge")
         residuals = np.asarray(out["residuals"])
@@ -523,12 +537,7 @@ def _period_node(block: str, kernel: AgentKernel) -> Callable[..., _AgentOutcome
     def node(**kwargs: Any) -> _AgentOutcome:  # noqa: ANN401
         inputs = kwargs.pop(AGENT_INPUTS)[block]
         external = {**inputs["params"], **kwargs}
-        period = kernel.period(
-            inputs["grid"],
-            external,
-            inputs["V_next"],
-            scale=kernel.taste_shock_scale(inputs["params"]),
-        )
+        period = kernel.period(inputs["grid"], external, inputs["V_next"])
         return _AgentOutcome(period, kernel.aggregates(period, inputs["D"], external))
 
     return node
@@ -543,16 +552,10 @@ def _steady_state_node(
         inputs = kwargs.pop(AGENT_INPUTS)[block]
         external = {**inputs["params"], **kwargs}
         grid = inputs["grid"]
-        scale = kernel.taste_shock_scale(inputs["params"])
-        V, vfi_converged = kernel.solve_value_function(
-            grid,
-            external,
-            inputs["V_init"],
-            scale=scale,
-            tol=vfi_tol,
-            max_iter=100,
+        V, vfi_converged = kernel.solve_backward(
+            grid, external, inputs["V_init"], tol=vfi_tol
         )
-        period = kernel.period(grid, external, V, scale=scale)
+        period = kernel.period(grid, external, V)
         D, distribution_converged = kernel.stationary_distribution(
             grid,
             period,
@@ -563,7 +566,7 @@ def _steady_state_node(
         return _AgentOutcome(
             period,
             kernel.aggregates(period, D, external),
-            value_function=V,
+            backward=V,
             distribution=D,
             vfi_converged=vfi_converged,
             distribution_converged=distribution_converged,

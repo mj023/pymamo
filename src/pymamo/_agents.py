@@ -1,4 +1,6 @@
-"""Agent numerics: choice values, smoothed Bellman operator, distribution.
+"""Agent numerics for grid search: choice values, smoothed Bellman operator,
+distribution. The shared parts (grid, evaluation of the agent functions,
+aggregates, stationary distribution) are also used by the EGM kernel.
 
 Arrays are indexed (endogenous state, exogenous state, choice): `(n_a, n_z, n_k)`.
 Exogenous processes are combined into one Markov chain (Kronecker product) and
@@ -25,6 +27,7 @@ import jax.scipy.sparse.linalg
 import numpy as np
 from jax import Array
 
+from pymamo.agent_solvers import INVERSE_MARGINAL_UTILITY
 from pymamo.agents import Agents
 
 
@@ -53,16 +56,18 @@ class AgentGrid:
 
 
 class AgentPeriod(NamedTuple):
-    """Agent quantities in one period, given next period's value function."""
+    """Agent quantities in one period, given next period's backward variable."""
 
     choices: dict[str, Array]
-    """Agent variables per (state, choice), shape (n_a, n_z, n_k)."""
+    """Agent variables per (state, choice), shape (n_a, n_z, n_k) for grid
+    search; at the optimal choice, shape (n_a, n_z), for EGM."""
 
-    value_function: Array
-    """Bellman update, shape (n_a, n_z)."""
+    backward: Array
+    """This period's backward variable, shape (n_a, n_z): the value function
+    (grid search) or the marginal value of the endogenous state (EGM)."""
 
-    probabilities: Array
-    """Choice probabilities, shape (n_a, n_z, n_k)."""
+    probabilities: Array | None
+    """Choice probabilities, shape (n_a, n_z, n_k); None for EGM."""
 
 
 class AgentChoices(NamedTuple):
@@ -85,7 +90,13 @@ class AgentChoices(NamedTuple):
 
 
 class AgentKernel:
-    """Compiled form of an `Agents` declaration."""
+    """Compiled form of an `Agents` declaration, solved by grid search."""
+
+    backward_name = "V"
+    """Name of the backward variable in the variable vector."""
+
+    max_iter = 100
+    """Maximum number of steps of the backward solve (Newton steps here)."""
 
     def __init__(self, agents: Agents) -> None:
         self.agents = agents
@@ -95,7 +106,11 @@ class AgentKernel:
         self.next_endogenous = f"next_{self.endogenous}"
 
         functions = {
-            **agents.functions,
+            **{
+                k: v
+                for k, v in agents.functions.items()
+                if k != INVERSE_MARGINAL_UTILITY
+            },
             self.next_endogenous: agents.state_transitions[self.endogenous],
             **agents.constraints,
         }
@@ -129,7 +144,8 @@ class AgentKernel:
         names = (
             [] if "discount_factor" in self.agents.functions else ["discount_factor"]
         )
-        if self.agents.taste_shocks.scale is None:
+        taste_shocks = self.agents.taste_shocks
+        if taste_shocks is not None and taste_shocks.scale is None:
             names.append("taste_shocks")
         names += [
             name
@@ -155,6 +171,24 @@ class AgentKernel:
     # ----------------------------------------------------------------------------
 
     def build_grid(self, params: Mapping) -> AgentGrid:
+        exogenous, transition = self.exogenous_chain(params)
+        action_grids = [self.agents.actions[a].to_jax() for a in self.actions]
+        actions = {
+            name: mesh.ravel()
+            for name, mesh in zip(
+                self.actions, jnp.meshgrid(*action_grids, indexing="ij"), strict=True
+            )
+        }
+        return AgentGrid(
+            endogenous=self.agents.states[self.endogenous].to_jax(),
+            exogenous=exogenous,
+            actions=actions,
+            transition=transition,
+        )
+
+    def exogenous_chain(self, params: Mapping) -> tuple[dict[str, Array], Array]:
+        """Values of each exogenous state on the combined Markov chain, and its
+        transition matrix."""
         states = self.agents.states
         values, transition = [], jnp.ones((1, 1))
         for name in self.exogenous:
@@ -170,23 +204,24 @@ class AgentKernel:
                 self.exogenous, jnp.meshgrid(*values, indexing="ij"), strict=True
             )
         }
-        action_grids = [self.agents.actions[a].to_jax() for a in self.actions]
-        actions = {
-            name: mesh.ravel()
-            for name, mesh in zip(
-                self.actions, jnp.meshgrid(*action_grids, indexing="ij"), strict=True
-            )
-        }
-        return AgentGrid(
-            endogenous=states[self.endogenous].to_jax(),
-            exogenous=exogenous,
-            actions=actions,
-            transition=transition,
-        )
+        return exogenous, transition
 
     # ----------------------------------------------------------------------------
     # One period
     # ----------------------------------------------------------------------------
+
+    def initial_backward(self, grid: AgentGrid) -> Array:
+        """Starting value of the backward variable when nothing better is known."""
+        return jnp.zeros(grid.shape)
+
+    def evaluate(self, own: Mapping[str, Array], external: Mapping) -> dict:
+        """All agent functions at the given states and actions (arrays of one
+        shape), together with `own`."""
+        shape = next(iter(own.values())).shape
+        flat = {n: jnp.broadcast_to(v, shape).ravel() for n, v in own.items()}
+        args = {a: external[a] for a in self.external_args}
+        outputs = jax.vmap(lambda point: self._point_function(**point, **args))(flat)
+        return dict(own) | {n: v.reshape(shape) for n, v in outputs.items()}
 
     def choices(self, grid: AgentGrid, external: Mapping) -> dict[str, Array]:
         """Evaluate all agent functions for every (state, choice)."""
@@ -203,10 +238,7 @@ class AgentKernel:
                 for n, v in grid.actions.items()
             },
         }
-        flat = {n: v.ravel() for n, v in own.items()}
-        args = {a: external[a] for a in self.external_args}
-        outputs = jax.vmap(lambda point: self._point_function(**point, **args))(flat)
-        return own | {n: v.reshape(shape) for n, v in outputs.items()}
+        return self.evaluate(own, external)
 
     def prepare(self, grid: AgentGrid, external: Mapping) -> AgentChoices:
         """Everything about the choices that does not depend on the value function.
@@ -257,16 +289,13 @@ class AgentKernel:
         return V, probabilities
 
     def period(
-        self,
-        grid: AgentGrid,
-        external: Mapping,
-        value_function_next: Array,
-        *,
-        scale: Array,
+        self, grid: AgentGrid, external: Mapping, backward_next: Array
     ) -> AgentPeriod:
+        """One period, given next period's value function. `external` holds the
+        aggregate variables and the block's parameters."""
         prepared = self.prepare(grid, external)
         V, probabilities = self.bellman(
-            grid, prepared, value_function_next, scale=scale
+            grid, prepared, backward_next, scale=self.taste_shock_scale(external)
         )
         return AgentPeriod(prepared.choices, V, probabilities)
 
@@ -298,15 +327,8 @@ class AgentKernel:
     # Steady state
     # ----------------------------------------------------------------------------
 
-    def solve_value_function(
-        self,
-        grid: AgentGrid,
-        external: Mapping,
-        initial: Array,
-        *,
-        scale: Array,
-        tol: float,
-        max_iter: int,
+    def solve_backward(
+        self, grid: AgentGrid, external: Mapping, initial: Array, *, tol: float
     ) -> tuple[Array, Array]:
         """The root of T(V) - V; returns (V, converged).
 
@@ -315,7 +337,8 @@ class AgentKernel:
         differentiating the iterations; see `_value_function_jvp`.
         """
         prepared = self.prepare(grid, external)
-        return _value_function(self, grid, prepared, initial, scale, tol, max_iter)
+        scale = self.taste_shock_scale(external)
+        return _value_function(self, grid, prepared, initial, scale, tol, self.max_iter)
 
     def _newton_value_function(
         self,
@@ -376,66 +399,75 @@ class AgentKernel:
         tol: float,
         max_iter: int,
     ) -> tuple[Array, Array]:
-        """The stationary distribution; returns (D, converged).
-
-        D is the root of f(D) = Lambda' D - D - (sum(D) - 1) / N: at a root,
-        summing over all N cells gives sum(D) = 1, and then D is stationary. The
-        last term also makes the Jacobian of f non-singular (Lambda' - I alone
-        is singular, by mass conservation), as the implicit function theorem
-        requires. f is affine, so the root is found by BiCGStab, starting from
-        `initial`, then made non-negative and polished by forward iteration until
-        the change is at most `tol`.
-        """
+        """The stationary distribution; returns (D, converged). The transition is
+        built once, so each step is a matrix product."""
         lottery = self.lottery(grid, period)
-        n_cells = grid.shape[0] * grid.shape[1]
-
-        def residual(D: Array) -> Array:
-            return _apply_forward(lottery, D, grid) - D - (D.sum() - 1.0) / n_cells
-
-        def solve(f: Callable, D0: Array) -> tuple[Array, Array]:
-            constant = f(jnp.zeros_like(D0))
-            D, _ = jax.scipy.sparse.linalg.bicgstab(
-                lambda D: f(D) - constant, -constant, x0=D0, tol=1e-13, atol=0.0
-            )
-            # The Krylov solution can have entries of order -1e-15 where the
-            # mass is zero; forward iteration keeps D non-negative from here.
-            D = jnp.maximum(D, 0.0)
-            return self._iterate_distribution(
-                grid, lottery, D / D.sum(), tol=tol, max_iter=max_iter
-            )
-
-        return jax.lax.custom_root(
-            residual, initial, solve, _tangent_solve, has_aux=True
+        return stationary_distribution(
+            lambda D: _apply_forward(lottery, D, grid),
+            initial,
+            tol=tol,
+            max_iter=max_iter,
         )
 
-    def _iterate_distribution(
-        self,
-        grid: AgentGrid,
-        lottery: Array,
-        initial: Array,
-        *,
-        tol: float,
-        max_iter: int,
-    ) -> tuple[Array, Array]:
-        """Forward iteration from `initial`; returns (D, converged)."""
 
-        def not_done(state: tuple[Array, Array, Array]) -> Array:
-            _, change, it = state
-            # ~isnan, not isfinite: the loop starts from change = inf.
-            return (change > tol) & (it < max_iter) & ~jnp.isnan(change)
+def stationary_distribution(
+    forward: Callable[[Array], Array],
+    initial: Array,
+    *,
+    tol: float,
+    max_iter: int,
+) -> tuple[Array, Array]:
+    """The fixed point of the linear map `forward` with total mass one; returns
+    (D, converged).
 
-        def step(state: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
-            D, _, it = state
-            D_new = _apply_forward(lottery, D, grid)
-            # Rounding in the transition probabilities would otherwise let the
-            # total mass drift over many iterations.
-            D_new = D_new / D_new.sum()
-            return D_new, jnp.max(jnp.abs(D_new - D)), it + 1
+    D is the root of f(D) = forward(D) - D - (sum(D) - 1) / N: at a root,
+    summing over all N cells gives sum(D) = 1, and then D is stationary. The
+    last term also makes the Jacobian of f non-singular (forward - I alone is
+    singular, by mass conservation), as the implicit function theorem requires.
+    f is affine, so the root is found by BiCGStab, starting from `initial`, then
+    made non-negative and polished by forward iteration until the change is at
+    most `tol`. Derivatives come from `custom_root`.
+    """
+    n_cells = initial.size
 
-        D, change, _ = jax.lax.while_loop(
-            not_done, step, (initial, jnp.asarray(jnp.inf), jnp.asarray(0))
+    def residual(D: Array) -> Array:
+        return forward(D) - D - (D.sum() - 1.0) / n_cells
+
+    def solve(f: Callable, D0: Array) -> tuple[Array, Array]:
+        constant = f(jnp.zeros_like(D0))
+        D, _ = jax.scipy.sparse.linalg.bicgstab(
+            lambda D: f(D) - constant, -constant, x0=D0, tol=1e-13, atol=0.0
         )
-        return D, change <= tol
+        # The Krylov solution can have entries of order -1e-15 where the mass is
+        # zero; forward iteration keeps D non-negative from here.
+        D = jnp.maximum(D, 0.0)
+        return _iterate_distribution(forward, D / D.sum(), tol=tol, max_iter=max_iter)
+
+    return jax.lax.custom_root(residual, initial, solve, _tangent_solve, has_aux=True)
+
+
+def _iterate_distribution(
+    forward: Callable[[Array], Array], initial: Array, *, tol: float, max_iter: int
+) -> tuple[Array, Array]:
+    """Forward iteration from `initial`; returns (D, converged)."""
+
+    def not_done(state: tuple[Array, Array, Array]) -> Array:
+        _, change, it = state
+        # ~isnan, not isfinite: the loop starts from change = inf.
+        return (change > tol) & (it < max_iter) & ~jnp.isnan(change)
+
+    def step(state: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
+        D, _, it = state
+        D_new = forward(D)
+        # Rounding in the transition probabilities would otherwise let the total
+        # mass drift over many iterations.
+        D_new = D_new / D_new.sum()
+        return D_new, jnp.max(jnp.abs(D_new - D)), it + 1
+
+    D, change, _ = jax.lax.while_loop(
+        not_done, step, (initial, jnp.asarray(jnp.inf), jnp.asarray(0))
+    )
+    return D, change <= tol
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(0,))

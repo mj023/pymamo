@@ -5,7 +5,6 @@ from krusell_smith_model import build_households, default_params
 
 from pymamo._agents import AgentKernel
 
-
 KERNEL = AgentKernel(build_households())
 PARAMS = default_params()["households"]
 
@@ -15,11 +14,10 @@ def household_savings(r):
     kernel, params = KERNEL, PARAMS
     grid = kernel.build_grid(params)
     external = {**params, "r": r, "w": 1.2}
-    scale = kernel.taste_shock_scale(params)
-    V, _ = kernel.solve_value_function(
-        grid, external, jnp.zeros(grid.shape), scale=scale, tol=1e-12, max_iter=100
+    V, _ = kernel.solve_backward(
+        grid, external, kernel.initial_backward(grid), tol=1e-12
     )
-    period = kernel.period(grid, external, V, scale=scale)
+    period = kernel.period(grid, external, V)
     D, _ = kernel.stationary_distribution(
         grid,
         period,
@@ -51,13 +49,8 @@ def test_implicit_reverse_derivative_matches_finite_difference(finite_difference
 def total_value(r):
     kernel, params = KERNEL, PARAMS
     grid = kernel.build_grid(params)
-    V, _ = kernel.solve_value_function(
-        grid,
-        {**params, "r": r, "w": 1.2},
-        jnp.zeros(grid.shape),
-        scale=kernel.taste_shock_scale(params),
-        tol=1e-12,
-        max_iter=100,
+    V, _ = kernel.solve_backward(
+        grid, {**params, "r": r, "w": 1.2}, jnp.zeros(grid.shape), tol=1e-12
     )
     return V.sum()
 

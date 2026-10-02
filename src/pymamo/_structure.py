@@ -18,6 +18,7 @@ import dags
 import dags.exceptions
 
 from pymamo._agents import AgentKernel
+from pymamo._egm import make_kernel
 from pymamo._params import ParamSpec, Template
 from pymamo.processes import RouwenhorstAR1Process
 
@@ -109,7 +110,7 @@ class _Analysis:
     def __init__(self, model: Model) -> None:
         self.model = model
         self.errors: list[str] = []
-        self.kernels = {b: AgentKernel(a) for b, a in model.agents.items()}
+        self.kernels = {b: make_kernel(a) for b, a in model.agents.items()}
         self.exogenous = tuple(
             n for n, law in model.laws_of_motion.items() if _is_process(law)
         )
