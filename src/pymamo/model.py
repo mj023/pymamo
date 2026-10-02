@@ -38,7 +38,7 @@ import numpy as np
 from jax import Array
 
 from pymamo._agents import AgentGrid, AgentKernel, AgentPeriod
-from pymamo._egm import EGMGrid, EGMKernel
+from pymamo._egm import EGMGrid
 from pymamo._params import Params
 from pymamo._structure import AGENT_INPUTS, analyze, period_graph
 from pymamo.agents import Agents
@@ -241,13 +241,6 @@ class Model:
         the beginning of t+1, which is determined at t.
 
         """
-        egm = [
-            b for b, k in self._structure.kernels.items() if isinstance(k, EGMKernel)
-        ]
-        if egm:
-            raise NotImplementedError(
-                f"Linearizing agent blocks solved by EGM ({egm}) is not supported yet."
-            )
         model_params, block_params = self._structure.params.resolve(params)
         structure = self._structure
         grids = {b: a.grid for b, a in steady_state.agents.items()}

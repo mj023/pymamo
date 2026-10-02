@@ -1,5 +1,6 @@
 """Linearize equilibrium residuals around the steady state into a `LinearSystem`."""
 
+import functools
 from collections.abc import Callable, Sequence
 
 import jax
@@ -19,6 +20,7 @@ def linearize(
     var_names: Sequence[str],
     shock_names: Sequence[str],
     steady_state_tol: float | None = 1e-8,
+    chunk_size: int = 256,
 ) -> LinearSystem:
     """Differentiate `residuals` at the steady state with forward-mode autodiff.
 
@@ -30,6 +32,9 @@ def linearize(
         shock_names: Names of the innovations; the steady state has eps = 0.
         steady_state_tol: Raise if max |F(x_ss, x_ss, x_ss, 0)| exceeds this.
             None skips the check (e.g. inside `jit`).
+        chunk_size: Number of Jacobian columns computed at once. Memory grows
+            with it; with heterogeneous agents each column carries a derivative
+            through every agent array, so all columns at once do not fit.
 
     """
     x_ss = jnp.asarray(steady_state)
@@ -46,8 +51,8 @@ def linearize(
                 f"{steady_state_tol:.1e}."
             )
 
-    jacobians = jax.jit(jax.jacfwd(residuals, argnums=(0, 1, 2, 3)))
-    C, B, A, D = jacobians(x_ss, x_ss, x_ss, eps_ss)
+    jacobians = jax.jit(functools.partial(_jacobians, residuals, chunk_size=chunk_size))
+    C, B, A, D = jacobians((x_ss, x_ss, x_ss, eps_ss))
     return LinearSystem(
         A=A,
         B=B,
@@ -56,3 +61,35 @@ def linearize(
         var_names=tuple(var_names),
         shock_names=tuple(shock_names),
     )
+
+
+def _jacobians(
+    residuals: Residuals, primals: tuple[Array, ...], *, chunk_size: int
+) -> list[Array]:
+    """Jacobian of `residuals` with respect to each argument, in chunks of
+    columns: linearize once per argument, then apply the linear map to blocks of
+    unit vectors one after the other."""
+    jacobians = []
+    for position, primal in enumerate(primals):
+
+        def partial(arg: Array, position: int = position) -> Array:
+            args = list(primals)
+            args[position] = arg
+            return residuals(*args)
+
+        n = primal.shape[0]
+        out, linear = jax.linearize(partial, primal)
+        if n == 0:
+            jacobians.append(jnp.zeros((out.shape[0], 0), out.dtype))
+            continue
+        size = min(chunk_size, n)
+        n_chunks = -(-n // size)
+        indices = jnp.arange(n_chunks * size).reshape(n_chunks, size)
+
+        def columns(chunk: Array, n: int = n, linear: Callable = linear) -> Array:
+            basis = jax.nn.one_hot(chunk, n, dtype=primals[0].dtype)
+            return jax.vmap(linear)(basis)
+
+        blocks = jax.lax.map(columns, indices)
+        jacobians.append(blocks.reshape(-1, out.shape[0])[:n].T)
+    return jacobians
