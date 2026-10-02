@@ -20,6 +20,7 @@ from typing import NamedTuple
 import dags
 import jax
 import jax.numpy as jnp
+import jax.scipy.sparse.linalg
 from jax import Array
 
 from pymamo.agents import Agents
@@ -60,6 +61,25 @@ class AgentPeriod(NamedTuple):
 
     probabilities: Array
     """Choice probabilities, shape (n_a, n_z, n_k)."""
+
+
+class AgentChoices(NamedTuple):
+    """The parts of a period that do not depend on the value function."""
+
+    choices: dict[str, Array]
+    """Agent variables per (state, choice), shape (n_a, n_z, n_k)."""
+
+    feasible: Array
+    """Whether each choice satisfies all constraints, shape (n_a, n_z, n_k)."""
+
+    discount_factor: Array
+    """A scalar, or per (state, choice) if it is an agent function."""
+
+    index: Array
+    """Lower grid index of next period's endogenous state, shape (n_a, n_z, n_k)."""
+
+    t: Array
+    """Position of next period's endogenous state in that grid interval."""
 
 
 class AgentKernel:
@@ -186,6 +206,55 @@ class AgentKernel:
         outputs = jax.vmap(lambda point: self._point_function(**point, **args))(flat)
         return own | {n: v.reshape(shape) for n, v in outputs.items()}
 
+    def prepare(self, grid: AgentGrid, external: Mapping) -> AgentChoices:
+        """Everything about the choices that does not depend on the value function.
+
+        `external` holds the aggregate variables and parameters the agent
+        functions use, and `discount_factor` unless it is an agent function.
+        """
+        choices = self.choices(grid, external)
+        feasible = jnp.ones(choices["utility"].shape, dtype=bool)
+        for name in self.agents.constraints:
+            feasible &= choices[name]
+        index, t = _locate(grid.endogenous, choices[self.next_endogenous])
+        return AgentChoices(
+            choices=choices,
+            feasible=feasible,
+            discount_factor=choices.get(
+                "discount_factor", external.get("discount_factor")
+            ),
+            index=index,
+            t=t,
+        )
+
+    def bellman(
+        self,
+        grid: AgentGrid,
+        prepared: AgentChoices,
+        value_function_next: Array,
+        *,
+        scale: Array,
+    ) -> tuple[Array, Array]:
+        """Smoothed Bellman update; returns (V, choice probabilities).
+
+        The expectation over next period's exogenous states is taken on the grid
+        before interpolating: both are linear, and the interpolation weights do
+        not depend on the exogenous state.
+        """
+        expected = value_function_next @ grid.transition.T
+        z = jnp.arange(grid.shape[1])[None, :, None]
+        lower = expected[prepared.index, z]
+        upper = expected[prepared.index + 1, z]
+        continuation = lower + prepared.t * (upper - lower)
+        W = jnp.where(
+            prepared.feasible,
+            prepared.choices["utility"] + prepared.discount_factor * continuation,
+            -jnp.inf,
+        )
+        V = scale * jax.scipy.special.logsumexp(W / scale, axis=-1)
+        probabilities = jax.nn.softmax(W / scale, axis=-1)
+        return V, probabilities
+
     def period(
         self,
         grid: AgentGrid,
@@ -194,25 +263,11 @@ class AgentKernel:
         *,
         scale: Array,
     ) -> AgentPeriod:
-        """`external` holds the aggregate variables and parameters the agent
-        functions use, and `discount_factor` unless it is an agent function."""
-        choices = self.choices(grid, external)
-        discount_factor = choices.get(
-            "discount_factor", external.get("discount_factor")
+        prepared = self.prepare(grid, external)
+        V, probabilities = self.bellman(
+            grid, prepared, value_function_next, scale=scale
         )
-        feasible = jnp.ones(choices["utility"].shape, dtype=bool)
-        for name in self.agents.constraints:
-            feasible &= choices[name]
-        continuation = _interpolate(
-            grid.endogenous, value_function_next, choices[self.next_endogenous]
-        )
-        expected = jnp.einsum("ijkm,jm->ijk", continuation, grid.transition)
-        W = jnp.where(
-            feasible, choices["utility"] + discount_factor * expected, -jnp.inf
-        )
-        V = scale * jax.scipy.special.logsumexp(W / scale, axis=-1)
-        probabilities = jax.nn.softmax(W / scale, axis=-1)
-        return AgentPeriod(choices, V, probabilities)
+        return AgentPeriod(prepared.choices, V, probabilities)
 
     def aggregates(
         self, period: AgentPeriod, distribution: Array, available: Mapping
@@ -224,24 +279,19 @@ class AgentKernel:
             for name, fn in self.agents.aggregates.items()
         }
 
-    def forward(
-        self, grid: AgentGrid, period: AgentPeriod, distribution: Array
-    ) -> Array:
-        """Distribution over states next period (Young's lottery, then Pi)."""
-        n_a, n_z = grid.shape
+    def lottery(self, grid: AgentGrid, period: AgentPeriod) -> Array:
+        """Probability of moving from (i, j) to endogenous grid point l, before
+        the exogenous transition: shape (n_a, n_z, n_a) (Young's lottery)."""
         index, lower_weight = _lottery(
             grid.endogenous, period.choices[self.next_endogenous]
         )
-        mass = distribution[:, :, None] * period.probabilities
-        z = jnp.broadcast_to(jnp.arange(n_z)[None, :, None], mass.shape)
-        end_of_period = (
-            jnp.zeros((n_a, n_z))
-            .at[index, z]
-            .add(lower_weight * mass)
-            .at[index + 1, z]
-            .add((1 - lower_weight) * mass)
-        )
-        return end_of_period @ grid.transition
+        return _choice_matrix(index, lower_weight, period.probabilities)
+
+    def forward(
+        self, grid: AgentGrid, period: AgentPeriod, distribution: Array
+    ) -> Array:
+        """Distribution over states next period."""
+        return _apply_forward(self.lottery(grid, period), distribution, grid)
 
     # ----------------------------------------------------------------------------
     # Steady state
@@ -257,10 +307,17 @@ class AgentKernel:
         tol: float,
         max_iter: int,
     ) -> tuple[Array, Array]:
-        """Value function iteration; returns (V, converged)."""
+        """Newton's method on V - T(V) = 0; returns (V, converged).
 
-        def update(V: Array) -> Array:
-            return self.period(grid, external, V, scale=scale).value_function
+        With taste shocks, the Bellman operator T is smooth, with derivative
+        T'(V) H = discount * sum_k p_k * interpolate(H Pi'), so Newton's method
+        is policy iteration: it converges in a few steps instead of the
+        hundreds that value function iteration needs at a discount factor close
+        to one. The Newton system is solved inexactly by BiCGStab, which only
+        needs products with T'(V) (GMRES needed several times more of them).
+        Convergence: max |T(V) - V| <= tol.
+        """
+        prepared = self.prepare(grid, external)
 
         def not_done(state: tuple[Array, Array, Array]) -> Array:
             _, change, it = state
@@ -269,8 +326,22 @@ class AgentKernel:
 
         def step(state: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
             V, _, it = state
-            V_new = update(V)
-            return V_new, jnp.max(jnp.abs(V_new - V)), it + 1
+            V_new, probabilities = self.bellman(grid, prepared, V, scale=scale)
+            residual = V_new - V
+            weights = _choice_matrix(
+                prepared.index,
+                1.0 - prepared.t,
+                probabilities * prepared.discount_factor,
+            )
+
+            def newton_matrix(H: Array) -> Array:
+                expected = H @ grid.transition.T
+                return H - jnp.einsum("ijl,lj->ij", weights, expected)
+
+            newton_step, _ = jax.scipy.sparse.linalg.bicgstab(
+                newton_matrix, residual, tol=1e-6, atol=0.1 * tol
+            )
+            return V + newton_step, jnp.max(jnp.abs(residual)), it + 1
 
         V, change, _ = jax.lax.while_loop(
             not_done, step, (initial, jnp.asarray(jnp.inf), jnp.asarray(0))
@@ -278,10 +349,18 @@ class AgentKernel:
         return V, change <= tol
 
     def stationary_distribution(
-        self, grid: AgentGrid, period: AgentPeriod, *, tol: float, max_iter: int
+        self,
+        grid: AgentGrid,
+        period: AgentPeriod,
+        initial: Array,
+        *,
+        tol: float,
+        max_iter: int,
     ) -> tuple[Array, Array]:
-        """Forward iteration from the uniform distribution; returns (D, converged)."""
-        n_a, n_z = grid.shape
+        """Forward iteration from `initial`; returns (D, converged).
+
+        The transition is built once, so each step is a matrix product."""
+        lottery = self.lottery(grid, period)
 
         def not_done(state: tuple[Array, Array, Array]) -> Array:
             _, change, it = state
@@ -290,17 +369,36 @@ class AgentKernel:
 
         def step(state: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
             D, _, it = state
-            D_new = self.forward(grid, period, D)
+            D_new = _apply_forward(lottery, D, grid)
             # Rounding in the transition probabilities would otherwise let the
             # total mass drift over many iterations.
             D_new = D_new / D_new.sum()
             return D_new, jnp.max(jnp.abs(D_new - D)), it + 1
 
-        D0 = jnp.full((n_a, n_z), 1.0 / (n_a * n_z))
         D, change, _ = jax.lax.while_loop(
-            not_done, step, (D0, jnp.asarray(jnp.inf), jnp.asarray(0))
+            not_done, step, (initial, jnp.asarray(jnp.inf), jnp.asarray(0))
         )
         return D, change <= tol
+
+
+def _choice_matrix(index: Array, lower_weight: Array, mass: Array) -> Array:
+    """Sum over choices k of mass[i, j, k], split between the grid points
+    index[i, j, k] (share lower_weight) and index + 1: shape (n_a, n_z, n_a)."""
+    n_a, n_z, _ = mass.shape
+    i = jnp.broadcast_to(jnp.arange(n_a)[:, None, None], mass.shape)
+    j = jnp.broadcast_to(jnp.arange(n_z)[None, :, None], mass.shape)
+    return (
+        jnp.zeros((n_a, n_z, n_a))
+        .at[i, j, index]
+        .add(lower_weight * mass)
+        .at[i, j, index + 1]
+        .add((1 - lower_weight) * mass)
+    )
+
+
+def _apply_forward(lottery: Array, distribution: Array, grid: AgentGrid) -> Array:
+    end_of_period = jnp.einsum("ij,ijl->lj", distribution, lottery)
+    return end_of_period @ grid.transition
 
 
 def _locate(grid: Array, x: Array) -> tuple[Array, Array]:
@@ -309,13 +407,6 @@ def _locate(grid: Array, x: Array) -> tuple[Array, Array]:
     index = jnp.clip(jnp.searchsorted(grid, x, side="right") - 1, 0, grid.shape[0] - 2)
     t = (x - grid[index]) / (grid[index + 1] - grid[index])
     return index, t
-
-
-def _interpolate(grid: Array, values: Array, x: Array) -> Array:
-    """Linear interpolation of `values` (n_a, m) at x (...), returning (..., m)."""
-    index, t = _locate(grid, x)
-    lower, upper = values[index], values[index + 1]
-    return lower + t[..., None] * (upper - lower)
 
 
 def _lottery(grid: Array, x: Array) -> tuple[Array, Array]:

@@ -34,7 +34,6 @@ import dags
 import jax
 import jax.numpy as jnp
 import numpy as np
-import scipy.optimize
 from jax import Array
 
 from pymamo._agents import AgentGrid, AgentKernel, AgentPeriod
@@ -113,6 +112,9 @@ class Model:
             )
         object.__setattr__(self, "unknowns", tuple(self.unknowns))
         object.__setattr__(self, "_structure", analyze(self))
+        object.__setattr__(
+            self, "_steady_state_solver", jax.jit(self._solve_steady_state)
+        )
 
     # ----------------------------------------------------------------------------
     # Public API
@@ -139,22 +141,28 @@ class Model:
         tol: float = 1e-9,
         vfi_tol: float = 1e-12,
         distribution_tol: float = 1e-14,
+        max_iter: int = 50,
     ) -> SteadyState:
         """Solve for the steady state by root-finding over the endogenous states
         and the unknowns; exogenous states are at their unconditional mean.
 
-        For each guess, every agent block solves its problem by value function
-        iteration and its stationary distribution by forward iteration; the
-        residuals are the laws of motion of the endogenous states and the
-        equilibrium conditions, with every variable at its steady-state value.
+        For each guess, every agent block solves its problem (Newton's method on
+        the Bellman equation) and its stationary distribution (forward
+        iteration); the residuals are the laws of motion of the endogenous states
+        and the equilibrium conditions, with every variable at its steady-state
+        value. The guesses are updated by Newton's method with a backtracking
+        line search, using the exact Jacobian of the residuals. The whole solve
+        is one compiled JAX function, compiled once per model.
 
         Args:
             params: Parameters; see `get_params_template`.
             initial_guess: Starting values of the endogenous states and unknowns
                 (default 0).
             tol: Maximum absolute residual of the aggregate conditions.
-            vfi_tol: Convergence tolerance of value function iteration.
+            vfi_tol: Convergence tolerance of the agents' value functions,
+                max |T(V) - V|.
             distribution_tol: Convergence tolerance of the distributions.
+            max_iter: Maximum number of Newton steps on the aggregates.
 
         """
         model_params, block_params = self._structure.params.resolve(params)
@@ -167,30 +175,24 @@ class Model:
                 "endogenous states nor unknowns."
             )
         grids = self._build_grids(block_params)
-        evaluate = jax.jit(
-            functools.partial(
-                self._steady_state_evaluation,
-                vfi_tol=vfi_tol,
-                distribution_tol=distribution_tol,
-            )
-        )
-        warm_start = {"V": {b: jnp.zeros(g.shape) for b, g in grids.items()}}
-
-        def aggregate_residuals(values: np.ndarray) -> np.ndarray:
-            out = evaluate(
-                jnp.asarray(values), model_params, block_params, grids, warm_start["V"]
-            )
-            if all(bool(jnp.all(jnp.isfinite(V))) for V in out["V"].values()):
-                warm_start["V"] = out["V"]
-            return np.asarray(out["residuals"])
-
-        x0 = np.array([guess.get(n, 0.0) for n in searched], dtype=np.float64)
-        if searched:
-            x0 = scipy.optimize.root(
-                aggregate_residuals, x0, method="hybr", options={"xtol": 1e-13}
-            ).x
-        out = evaluate(
-            jnp.asarray(x0), model_params, block_params, grids, warm_start["V"]
+        x0 = jnp.asarray([float(guess.get(n, 0.0)) for n in searched])
+        initial = {
+            b: {
+                "V": jnp.zeros(g.shape),
+                "D": jnp.full(g.shape, 1.0 / g.shape[0] / g.shape[1]),
+            }
+            for b, g in grids.items()
+        }
+        out = self._steady_state_solver(
+            x0,
+            model_params,
+            block_params,
+            grids,
+            initial,
+            tol=tol,
+            vfi_tol=vfi_tol,
+            distribution_tol=distribution_tol,
+            max_iter=max_iter,
         )
         self._fail_if_not_steady_state(out, tol)
 
@@ -374,13 +376,61 @@ class Model:
         outcomes = {b: out.pop(b) for b in self.agents}
         return dict(given) | out, outcomes
 
+    def _solve_steady_state(
+        self,
+        x0: Array,
+        model_params: Mapping,
+        block_params: Mapping,
+        grids: Mapping[str, AgentGrid],
+        initial: Mapping[str, Mapping[str, Array]],
+        *,
+        tol: Array,
+        vfi_tol: Array,
+        distribution_tol: Array,
+        max_iter: Array,
+    ) -> dict[str, Any]:
+        """Newton's method on the aggregate residuals, inside one jit.
+
+        Each trial point computes the residuals and their Jacobian together
+        (forward-mode differentiation through the agents' solutions), so an
+        accepted step needs no further evaluation. Agents' value functions and
+        distributions are warm-started from the last accepted point.
+        """
+
+        def evaluate(x: Array, warm: Mapping) -> tuple[Array, dict]:
+            def residuals(x: Array) -> tuple[Array, dict]:
+                out = self._steady_state_evaluation(
+                    x,
+                    model_params,
+                    block_params,
+                    grids,
+                    warm,
+                    vfi_tol=vfi_tol,
+                    distribution_tol=distribution_tol,
+                )
+                return out["residuals"], out
+
+            if x.shape[0] == 0:
+                return jnp.zeros((0, 0)), residuals(x)[1]
+            return jax.jacfwd(residuals, has_aux=True)(x)
+
+        def warm_start(out: Mapping) -> dict:
+            return {b: {"V": out["V"][b], "D": out["D"][b]} for b in self.agents}
+
+        if x0.shape[0] == 0:
+            return evaluate(x0, initial)[1] | {"n_iter": jnp.asarray(0)}
+        out, n_iter = _newton(
+            evaluate, x0, initial, warm_start=warm_start, tol=tol, max_iter=max_iter
+        )
+        return out | {"n_iter": n_iter}
+
     def _steady_state_evaluation(
         self,
         searched_values: Array,
         model_params: Mapping,
         block_params: Mapping,
         grids: Mapping[str, AgentGrid],
-        V_init: Mapping[str, Array],
+        initial: Mapping[str, Mapping[str, Array]],
         *,
         vfi_tol: float,
         distribution_tol: float,
@@ -392,7 +442,12 @@ class Model:
             resolved = process.resolve(model_params.get(name, {}))
             given[name] = process.mean(resolved["rho"], resolved["mu"])
         agent_inputs = {
-            b: {"V_init": V_init[b], "params": block_params[b], "grid": grids[b]}
+            b: {
+                "V_init": initial[b]["V"],
+                "D_init": initial[b]["D"],
+                "params": block_params[b],
+                "grid": grids[b],
+            }
             for b in self.agents
         }
         graph = period_graph(
@@ -445,7 +500,10 @@ class Model:
             detail = ", ".join(
                 f"{n}={r:.2e}" for n, r in zip(names, residuals, strict=True)
             )
-            problems.append(f"aggregate residuals exceed tol={tol:g}: {detail}")
+            problems.append(
+                f"aggregate residuals exceed tol={tol:g} after {int(out['n_iter'])} "
+                f"Newton steps: {detail}"
+            )
         if problems:
             raise SteadyStateError(
                 "Steady state not found: " + "; ".join(problems) + ". Try a "
@@ -492,11 +550,15 @@ def _steady_state_node(
             inputs["V_init"],
             scale=scale,
             tol=vfi_tol,
-            max_iter=100_000,
+            max_iter=100,
         )
         period = kernel.period(grid, external, V, scale=scale)
         D, distribution_converged = kernel.stationary_distribution(
-            grid, period, tol=distribution_tol, max_iter=1_000_000
+            grid,
+            period,
+            inputs["D_init"],
+            tol=distribution_tol,
+            max_iter=1_000_000,
         )
         return _AgentOutcome(
             period,
@@ -508,6 +570,66 @@ def _steady_state_node(
         )
 
     return node
+
+
+# ----------------------------------------------------------------------------------
+# Newton's method on the aggregates
+# ----------------------------------------------------------------------------------
+
+
+def _newton(
+    evaluate: Callable[[Array, Any], tuple[Array, dict]],
+    x0: Array,
+    initial: Any,  # noqa: ANN401
+    *,
+    warm_start: Callable[[dict], Any],
+    tol: Array,
+    max_iter: Array,
+) -> tuple[dict, Array]:
+    """Newton's method with a backtracking line search on the sum of squares.
+
+    `evaluate(x, warm)` returns the Jacobian of the residuals and a dict holding
+    them under "residuals"; `warm_start(out)` gives the next evaluation's `warm`.
+    Returns the last accepted evaluation and the number of steps.
+    """
+
+    def sum_of_squares(out: Mapping) -> Array:
+        return jnp.sum(out["residuals"] ** 2)
+
+    def not_done(state: tuple) -> Array:
+        _, _, out, it = state
+        error = jnp.max(jnp.abs(out["residuals"]))
+        return (error > tol) & (it < max_iter) & ~jnp.isnan(error)
+
+    def newton_step(state: tuple) -> tuple:
+        x, J, out, it = state
+        step = -jnp.linalg.solve(J, out["residuals"])
+        current = sum_of_squares(out)
+        warm = warm_start(out)
+
+        def trial(scale: Array) -> tuple:
+            return scale, *evaluate(x + scale * step, warm)
+
+        def reject(search: tuple) -> Array:
+            scale, _, out_new, k = search
+            new = sum_of_squares(out_new)
+            sufficient = new <= (1 - 1e-4 * scale) * current
+            return ~(sufficient & jnp.isfinite(new)) & (k < 20)  # noqa: PLR2004
+
+        def halve(search: tuple) -> tuple:
+            scale, _, _, k = search
+            return (*trial(scale / 2), k + 1)
+
+        scale, J_new, out_new, _ = jax.lax.while_loop(
+            reject, halve, (*trial(jnp.asarray(1.0)), jnp.asarray(0))
+        )
+        return x + scale * step, J_new, out_new, it + 1
+
+    J0, out0 = evaluate(x0, initial)
+    _, _, out, n_iter = jax.lax.while_loop(
+        not_done, newton_step, (x0, J0, out0, jnp.asarray(0))
+    )
+    return out, n_iter
 
 
 # ----------------------------------------------------------------------------------

@@ -63,7 +63,7 @@ def test_missing_params_are_reported(model):
 def test_param_at_two_levels_is_ambiguous(model):
     params = default_params()
     params["risk_aversion"] = 2.0
-    with pytest.raises(ValueError, match="more than one level.*risk_aversion"):
+    with pytest.raises(ValueError, match=r"more than one level.*risk_aversion"):
         model.steady_state(params)
 
 
@@ -127,7 +127,7 @@ def test_lead_must_name_a_variable():
 
 
 def test_number_of_unknowns_must_match_conditions():
-    with pytest.raises(ValueError, match="1 unknown.* need as many equilibrium"):
+    with pytest.raises(ValueError, match=r"1 unknown.* need as many equilibrium"):
         _model_with(unknowns=("T",))
 
 
@@ -225,7 +225,9 @@ def test_two_identical_blocks_equal_one_block():
     one = build_model()
     one_params = default_params()
     one_ss = one.steady_state(one_params, initial_guess={"K": 5.0})
-    one_irf = pm.solve(one.linearize(one_params, one_ss)).impulse_response("Z", periods=200)
+    one_irf = pm.solve(one.linearize(one_params, one_ss)).impulse_response(
+        "Z", periods=200
+    )
 
     two = _two_blocks_model()
     two_params = _shared_params()

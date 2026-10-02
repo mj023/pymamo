@@ -53,7 +53,9 @@ class ParamSpec:
                 errors.invalid.append(f"{block} (expected a dict of parameters)")
                 own = {}
             blocks[block] = {
-                name: self._resolve_block_param(params, block, own, name, nested, errors)
+                name: self._resolve_block_param(
+                    params, block, own, name, nested, errors
+                )
                 for name, nested in names.items()
             }
             errors.unknown += [f"{block}.{k}" for k in own if k not in names]
@@ -70,7 +72,7 @@ class ParamSpec:
         own: Mapping,
         name: str,
         nested: dict | None,
-        errors: "_Errors",
+        errors: _Errors,
     ) -> Any:  # noqa: ANN401
         if name in own and name in params:
             errors.ambiguous.append(f"{name} (top level and {block}.{name})")
