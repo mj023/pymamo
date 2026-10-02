@@ -73,25 +73,30 @@ $ pixi run -e cuda13 python benchmarks/components.py --solver egm --size hd [--d
 
 | Solver | Model | (u′)⁻¹ | First call | Compiled | Newton steps | K − K_SSJ | SSJ (paper) |
 |---|---|---|---|---|---|---|---|
-| grid-search | small | – | 8.57 s | 1.35 s | 4 | −2.2e−01 | 0.42 s |
-| egm | small | numeric | 10.35 s | 0.93 s | 5 | −1.4e−08 | 0.42 s |
-| egm | small | closed-form | 9.62 s | **0.51 s** | 4 | −1.4e−08 | 0.42 s |
-| egm | hd | numeric | 25.50 s | 11.85 s | 4 | 9.2e−03 | 52.08 s |
-| egm | hd | closed-form | 20.90 s | **8.24 s** | 4 | 9.2e−03 | 52.08 s |
+| grid-search | small | – | 8.14 s | 1.06 s | 4 | −2.2e−01 | 0.42 s |
+| egm | small | numeric | 10.43 s | 0.64 s | 4 | −1.4e−08 | 0.42 s |
+| egm | small | closed-form | 9.69 s | **0.47 s** | 4 | −1.4e−08 | 0.42 s |
+| egm | hd | numeric | 26.27 s | 10.95 s | 4 | 9.2e−03 | 52.08 s |
+| egm | hd | closed-form | 21.79 s | **7.32 s** | 4 | 9.2e−03 | 52.08 s |
 
 - **EGM reproduces SSJ's steady state:** K agrees to 1.4e−8, within SSJ's own
   tolerance on the marginal value.
 - **The `hd` K differs from 3.142857 because of the calibration, not accuracy.**
   β and Z are SSJ's values for 7 income states; SSJ would recalibrate them for
   50.
-- **`small`:** pymamo is 20% slower than SSJ's paper time, once compiled.
-- **`hd`:** pymamo is about 6 times faster than SSJ's paper time.
+- **`small`:** pymamo is 12% slower than SSJ's paper time, once compiled.
+- **`hd`:** pymamo is about 7 times faster than SSJ's paper time.
+- **Run-to-run variation.** Scatter-adds on the GPU are not deterministic. A
+  final residual just above 1e-9 can occasionally cost one more Newton step
+  (one `hd` run took 5 steps and 8.5 s), so rerun outliers.
 - **Compiling takes 8–13 s.** It is paid once per model; later calls with new
   parameters reuse the compiled solver.
 
 ### Where the time goes
 
-All rows are on the GPU at SSJ's prices.
+These component timings were measured before the predicted warm start (see
+below), which changes only where a solve starts. All rows are on the GPU at
+SSJ's prices.
 
 - "Warm" starts from the solution at a 1% lower interest rate.
 - "Evaluation" is what one Newton step on K costs: households, distribution
@@ -122,7 +127,7 @@ All rows are on the GPU at SSJ's prices.
 ## How we got here
 
 The `small` model on the GPU, once compiled. The first five rows are grid
-search (with taste shocks), the last three EGM.
+search (with taste shocks), the last four EGM.
 
 | Change | Steady state |
 |---|---|
@@ -134,9 +139,10 @@ search (with taste shocks), the last three EGM.
 | EGM, first version | 2.3 s |
 | EGM: step invariants (next-period assets on the savings grid, cash on hand and its derivative) computed once per solve; the numeric (u′)⁻¹ stops when converged instead of after 50 Newton steps | 0.76 s |
 | EGM with the closed-form (u′)⁻¹ | 0.51 s |
+| Predicted warm starts: each trial point of the Newton step on K starts its household solves at their first-order prediction | 0.47 s |
 
 On `hd`, EGM takes 12.1 s with the numeric inverse and 8.2 s with the closed
-form.
+form; the predicted warm starts bring these to 10.95 s and 7.32 s.
 
 **What each step removed:**
 
@@ -161,6 +167,23 @@ form.
     is too large.
 - **EGM.** It computes the optimal savings choice directly at 3,500 states,
   instead of evaluating 500 choices at each, and needs no taste shocks.
+- **Predicted warm starts.** The Jacobian of the aggregate Newton step already
+  contains dVa/dK and dD/dK, so each trial point starts from
+  Va + (dVa/dK) ΔK and D + (dD/dK) ΔK instead of the last solution. The
+  starting error becomes O(ΔK²) instead of O(ΔK).
+  - The last solve needs 1–6 EGM steps instead of about 260.
+  - The earlier ones still start far enough away that, at 0.955 per step, they
+    need 260–470 steps.
+
+  EGM steps per household solve (`small`, closed form):
+
+  | | Solves | Total |
+  |---|---|---|
+  | Last solution as start | 647, 530, 485, 415, 276, 261, 261 | 2,975 |
+  | Predicted start | 647, 473, 398, 259, 1 | 1,778 |
+
+  Wall-clock gains are 8–31%: the cold first solve and the per-evaluation
+  distribution and derivative solves don't shrink.
 
 ## What did not help
 
@@ -202,10 +225,6 @@ double-precision arithmetic:
 
 ## Open ideas
 
-- **Predicted warm starts.** The aggregate Newton already computes dVa/dK and
-  dD/dK. Starting each household solve at Va + (dVa/dK) ΔK would make the
-  starting error O(ΔK²) instead of O(ΔK). Warm solves currently need nearly as
-  many EGM steps as cold ones.
 - **Tolerances.** Ours are four orders of magnitude stricter than SSJ's. At
   SSJ's tolerances, EGM would need about 30% fewer steps.
 - **Linearization of EGM blocks**, which is not supported yet.

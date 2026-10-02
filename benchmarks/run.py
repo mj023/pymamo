@@ -23,8 +23,16 @@ def main() -> None:
     rows = []
     for solver, size, inverse in CONFIGURATIONS:
         out = subprocess.run(
-            [sys.executable, str(script), "--solver", solver, "--size", size,
-             "--inverse", inverse],
+            [
+                sys.executable,
+                str(script),
+                "--solver",
+                solver,
+                "--size",
+                size,
+                "--inverse",
+                inverse,
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -32,8 +40,10 @@ def main() -> None:
         rows.append(json.loads(out.stdout.strip().splitlines()[-1]))
         print(rows[-1], file=sys.stderr, flush=True)
 
-    print("| Solver | Model | (u')^-1 | First call | Compiled | Newton steps | "
-          "K - K_SSJ | SSJ (paper) |")
+    print(
+        "| Solver | Model | (u')^-1 | First call | Compiled | Newton steps | "
+        "K - K_SSJ | SSJ (paper) |"
+    )
     print("|---|---|---|---|---|---|---|---|")
     for r in rows:
         print(

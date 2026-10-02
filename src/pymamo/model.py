@@ -411,12 +411,15 @@ class Model:
 
         Each trial point computes the residuals and their Jacobian together
         (forward-mode differentiation through the agents' solutions), so an
-        accepted step needs no further evaluation. Agents' value functions and
-        distributions are warm-started from the last accepted point.
+        accepted step needs no further evaluation. The same pass gives the
+        derivatives of the agents' backward variables and distributions with
+        respect to the unknowns; each trial point starts its agents' solves from
+        their first-order prediction, so that the starting error is quadratic in
+        the step rather than linear.
         """
 
         def evaluate(x: Array, warm: Mapping) -> tuple[Array, dict]:
-            def residuals(x: Array) -> tuple[Array, dict]:
+            def residuals(x: Array) -> tuple[tuple[Array, dict], dict]:
                 out = self._steady_state_evaluation(
                     x,
                     model_params,
@@ -426,14 +429,23 @@ class Model:
                     vfi_tol=vfi_tol,
                     distribution_tol=distribution_tol,
                 )
-                return out["residuals"], out
+                return (out["residuals"], {"V": out["V"], "D": out["D"]}), out
 
             if x.shape[0] == 0:
                 return jnp.zeros((0, 0)), residuals(x)[1]
-            return jax.jacfwd(residuals, has_aux=True)(x)
+            (J, sensitivities), out = jax.jacfwd(residuals, has_aux=True)(x)
+            return J, out | {"sensitivities": sensitivities}
 
-        def warm_start(out: Mapping) -> dict:
-            return {b: {"V": out["V"][b], "D": out["D"][b]} for b in self.agents}
+        def warm_start(out: Mapping, dx: Array) -> dict:
+            """First-order prediction of the agents' solutions after a step dx."""
+            sensitivities = out["sensitivities"]
+            return {
+                b: {
+                    name: out[name][b] + sensitivities[name][b] @ dx
+                    for name in ("V", "D")
+                }
+                for b in self.agents
+            }
 
         if x0.shape[0] == 0:
             return evaluate(x0, initial)[1] | {"n_iter": jnp.asarray(0)}
@@ -588,15 +600,16 @@ def _newton(
     x0: Array,
     initial: Any,  # noqa: ANN401
     *,
-    warm_start: Callable[[dict], Any],
+    warm_start: Callable[[dict, Array], Any],
     tol: Array,
     max_iter: Array,
 ) -> tuple[dict, Array]:
     """Newton's method with a backtracking line search on the sum of squares.
 
     `evaluate(x, warm)` returns the Jacobian of the residuals and a dict holding
-    them under "residuals"; `warm_start(out)` gives the next evaluation's `warm`.
-    Returns the last accepted evaluation and the number of steps.
+    them under "residuals"; `warm_start(out, dx)` gives `warm` for evaluating at
+    a step dx from the point that produced `out`. Returns the last accepted
+    evaluation and the number of steps.
     """
 
     def sum_of_squares(out: Mapping) -> Array:
@@ -611,10 +624,10 @@ def _newton(
         x, J, out, it = state
         step = -jnp.linalg.solve(J, out["residuals"])
         current = sum_of_squares(out)
-        warm = warm_start(out)
 
         def trial(scale: Array) -> tuple:
-            return scale, *evaluate(x + scale * step, warm)
+            dx = scale * step
+            return scale, *evaluate(x + dx, warm_start(out, dx))
 
         def reject(search: tuple) -> Array:
             scale, _, out_new, k = search

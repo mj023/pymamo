@@ -24,13 +24,16 @@ import pymamo  # noqa: F401  (enables float64, which --dtype float32 undoes)
 parser = argparse.ArgumentParser()
 parser.add_argument("--solver", choices=["egm", "grid-search"], default="egm")
 parser.add_argument("--size", choices=["small", "hd"], default="small")
-parser.add_argument("--inverse", choices=["closed-form", "numeric"], default="closed-form")
+parser.add_argument(
+    "--inverse", choices=["closed-form", "numeric"], default="closed-form"
+)
 parser.add_argument("--dtype", choices=["float64", "float32"], default="float64")
 args = parser.parse_args()
 if args.dtype == "float32":
-    jax.config.update("jax_enable_x64", False)
+    jax.config.update("jax_enable_x64", False)  # noqa: FBT003
 
 import jax.numpy as jnp  # noqa: E402
+
 from models import model, params  # noqa: E402
 
 R, W = 0.01, 0.89
@@ -47,7 +50,9 @@ def timed(fn, *args, n=5):
 
 
 def main() -> None:
-    economy = model(args.solver, args.size, closed_form_inverse=args.inverse == "closed-form")
+    economy = model(
+        args.solver, args.size, closed_form_inverse=args.inverse == "closed-form"
+    )
     kernel = economy._structure.kernels["households"]  # noqa: SLF001
     _, block_params = economy._structure.params.resolve(params(args.size))  # noqa: SLF001
     block_params = block_params["households"]
@@ -85,7 +90,9 @@ def main() -> None:
     r_new = 1.01 * R
     result["backward_cold_ms"] = timed(jax.jit(backward), r_new, cold)
     result["backward_warm_ms"] = timed(jax.jit(backward), r_new, solved)
-    period = jax.jit(lambda: kernel.period(grid, external(r_new), backward(r_new, solved)))()
+    period = jax.jit(
+        lambda: kernel.period(grid, external(r_new), backward(r_new, solved))
+    )()
 
     def stationary(start):
         return kernel.stationary_distribution(
