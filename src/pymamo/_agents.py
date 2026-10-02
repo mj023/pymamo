@@ -1,4 +1,4 @@
-"""Household numerics: choice values, smoothed Bellman operator, distribution.
+"""Agent numerics: choice values, smoothed Bellman operator, distribution.
 
 Arrays are indexed (endogenous state, exogenous state, choice): `(n_a, n_z, n_k)`.
 Exogenous processes are combined into one Markov chain (Kronecker product) and
@@ -22,12 +22,12 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from pymamo.households import Households
+from pymamo.agents import Agents
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class HouseholdGrid:
+class AgentGrid:
     endogenous: Array
     """Grid of the endogenous state, shape (n_a,)."""
 
@@ -49,11 +49,11 @@ class HouseholdGrid:
         return next(iter(self.actions.values())).shape[0]
 
 
-class HouseholdPeriod(NamedTuple):
-    """Household quantities in one period, given next period's value function."""
+class AgentPeriod(NamedTuple):
+    """Agent quantities in one period, given next period's value function."""
 
     choices: dict[str, Array]
-    """Household variables per (state, choice), shape (n_a, n_z, n_k)."""
+    """Agent variables per (state, choice), shape (n_a, n_z, n_k)."""
 
     value_function: Array
     """Bellman update, shape (n_a, n_z)."""
@@ -62,20 +62,20 @@ class HouseholdPeriod(NamedTuple):
     """Choice probabilities, shape (n_a, n_z, n_k)."""
 
 
-class HouseholdKernel:
-    """Compiled form of a `Households` declaration."""
+class AgentKernel:
+    """Compiled form of an `Agents` declaration."""
 
-    def __init__(self, households: Households) -> None:
-        self.households = households
-        self.endogenous = households.endogenous_state
-        self.exogenous = households.exogenous_states
-        self.actions = tuple(households.actions)
+    def __init__(self, agents: Agents) -> None:
+        self.agents = agents
+        self.endogenous = agents.endogenous_state
+        self.exogenous = agents.exogenous_states
+        self.actions = tuple(agents.actions)
         self.next_endogenous = f"next_{self.endogenous}"
 
         functions = {
-            **households.functions,
-            self.next_endogenous: households.state_transitions[self.endogenous],
-            **households.constraints,
+            **agents.functions,
+            self.next_endogenous: agents.state_transitions[self.endogenous],
+            **agents.constraints,
         }
         self.outputs = tuple(functions)
         self._point_function = dags.concatenate_functions(
@@ -88,15 +88,52 @@ class HouseholdKernel:
         self.variables = (*own, *self.outputs)
         self.aggregate_args = {
             name: tuple(dags.get_free_arguments(fn))
-            for name, fn in households.aggregates.items()
+            for name, fn in agents.aggregates.items()
         }
+        local = {*self.variables, "distribution"}
+        self.aggregate_external_args = tuple(
+            dict.fromkeys(
+                a
+                for args in self.aggregate_args.values()
+                for a in args
+                if a not in local
+            )
+        )
+        """Arguments of the aggregate functions that are not agent variables."""
+
+    @property
+    def builtin_param_names(self) -> tuple[str, ...]:
+        """Parameters the block needs besides the arguments of its functions."""
+        names = (
+            [] if "discount_factor" in self.agents.functions else ["discount_factor"]
+        )
+        if self.agents.taste_shocks.scale is None:
+            names.append("taste_shocks")
+        names += [
+            name
+            for name in self.exogenous
+            if self.agents.states[name].runtime_param_names
+        ]
+        return tuple(names)
+
+    def nested_param_template(self, name: str) -> dict | None:
+        """Template of a builtin parameter that is a dict, else None."""
+        if name == "taste_shocks":
+            return {"scale": None}
+        if name in self.exogenous:
+            return dict.fromkeys(self.agents.states[name].runtime_param_names)
+        return None
+
+    def taste_shock_scale(self, params: Mapping) -> Array:
+        scale = self.agents.taste_shocks.scale
+        return params["taste_shocks"]["scale"] if scale is None else scale
 
     # ----------------------------------------------------------------------------
     # Grid
     # ----------------------------------------------------------------------------
 
-    def build_grid(self, params: Mapping) -> HouseholdGrid:
-        states = self.households.states
+    def build_grid(self, params: Mapping) -> AgentGrid:
+        states = self.agents.states
         values, transition = [], jnp.ones((1, 1))
         for name in self.exogenous:
             process = states[name]
@@ -111,14 +148,14 @@ class HouseholdKernel:
                 self.exogenous, jnp.meshgrid(*values, indexing="ij"), strict=True
             )
         }
-        action_grids = [self.households.actions[a].to_jax() for a in self.actions]
+        action_grids = [self.agents.actions[a].to_jax() for a in self.actions]
         actions = {
             name: mesh.ravel()
             for name, mesh in zip(
                 self.actions, jnp.meshgrid(*action_grids, indexing="ij"), strict=True
             )
         }
-        return HouseholdGrid(
+        return AgentGrid(
             endogenous=states[self.endogenous].to_jax(),
             exogenous=exogenous,
             actions=actions,
@@ -129,8 +166,8 @@ class HouseholdKernel:
     # One period
     # ----------------------------------------------------------------------------
 
-    def choices(self, grid: HouseholdGrid, external: Mapping) -> dict[str, Array]:
-        """Evaluate all household functions for every (state, choice)."""
+    def choices(self, grid: AgentGrid, external: Mapping) -> dict[str, Array]:
+        """Evaluate all agent functions for every (state, choice)."""
         n_a, n_z = grid.shape
         shape = (n_a, n_z, grid.n_choices)
         own = {
@@ -145,23 +182,26 @@ class HouseholdKernel:
             },
         }
         flat = {n: v.ravel() for n, v in own.items()}
-        outputs = jax.vmap(lambda point: self._point_function(**point, **external))(
-            flat
-        )
+        args = {a: external[a] for a in self.external_args}
+        outputs = jax.vmap(lambda point: self._point_function(**point, **args))(flat)
         return own | {n: v.reshape(shape) for n, v in outputs.items()}
 
     def period(
         self,
-        grid: HouseholdGrid,
+        grid: AgentGrid,
         external: Mapping,
         value_function_next: Array,
         *,
-        discount_factor: Array,
         scale: Array,
-    ) -> HouseholdPeriod:
+    ) -> AgentPeriod:
+        """`external` holds the aggregate variables and parameters the agent
+        functions use, and `discount_factor` unless it is an agent function."""
         choices = self.choices(grid, external)
+        discount_factor = choices.get(
+            "discount_factor", external.get("discount_factor")
+        )
         feasible = jnp.ones(choices["utility"].shape, dtype=bool)
-        for name in self.households.constraints:
+        for name in self.agents.constraints:
             feasible &= choices[name]
         continuation = _interpolate(
             grid.endogenous, value_function_next, choices[self.next_endogenous]
@@ -172,20 +212,20 @@ class HouseholdKernel:
         )
         V = scale * jax.scipy.special.logsumexp(W / scale, axis=-1)
         probabilities = jax.nn.softmax(W / scale, axis=-1)
-        return HouseholdPeriod(choices, V, probabilities)
+        return AgentPeriod(choices, V, probabilities)
 
     def aggregates(
-        self, period: HouseholdPeriod, distribution: Array, available: Mapping
+        self, period: AgentPeriod, distribution: Array, available: Mapping
     ) -> dict[str, Array]:
         joint = distribution[:, :, None] * period.probabilities
         inputs = {**available, **period.choices, "distribution": joint}
         return {
             name: fn(**{a: inputs[a] for a in self.aggregate_args[name]})
-            for name, fn in self.households.aggregates.items()
+            for name, fn in self.agents.aggregates.items()
         }
 
     def forward(
-        self, grid: HouseholdGrid, period: HouseholdPeriod, distribution: Array
+        self, grid: AgentGrid, period: AgentPeriod, distribution: Array
     ) -> Array:
         """Distribution over states next period (Young's lottery, then Pi)."""
         n_a, n_z = grid.shape
@@ -209,11 +249,10 @@ class HouseholdKernel:
 
     def solve_value_function(
         self,
-        grid: HouseholdGrid,
+        grid: AgentGrid,
         external: Mapping,
         initial: Array,
         *,
-        discount_factor: Array,
         scale: Array,
         tol: float,
         max_iter: int,
@@ -221,9 +260,7 @@ class HouseholdKernel:
         """Value function iteration; returns (V, converged)."""
 
         def update(V: Array) -> Array:
-            return self.period(
-                grid, external, V, discount_factor=discount_factor, scale=scale
-            ).value_function
+            return self.period(grid, external, V, scale=scale).value_function
 
         def not_done(state: tuple[Array, Array, Array]) -> Array:
             _, change, it = state
@@ -241,7 +278,7 @@ class HouseholdKernel:
         return V, change <= tol
 
     def stationary_distribution(
-        self, grid: HouseholdGrid, period: HouseholdPeriod, *, tol: float, max_iter: int
+        self, grid: AgentGrid, period: AgentPeriod, *, tol: float, max_iter: int
     ) -> tuple[Array, Array]:
         """Forward iteration from the uniform distribution; returns (D, converged)."""
         n_a, n_z = grid.shape

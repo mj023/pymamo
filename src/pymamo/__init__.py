@@ -6,6 +6,7 @@ import jax
 # precision; float32 would silently degrade every downstream result.
 jax.config.update("jax_enable_x64", True)  # noqa: FBT003
 
+from pymamo.agents import Agents  # noqa: E402
 from pymamo.exceptions import (  # noqa: E402
     BlanchardKahnError,
     PymamoError,
@@ -13,10 +14,14 @@ from pymamo.exceptions import (  # noqa: E402
     UnitRootError,
 )
 from pymamo.grids import IrregSpacedGrid, LinSpacedGrid, LogSpacedGrid  # noqa: E402
-from pymamo.households import Households  # noqa: E402
 from pymamo.linear_system import LinearSystem  # noqa: E402
 from pymamo.linearize import linearize  # noqa: E402
-from pymamo.model import Model, SteadyState, SteadyStateError  # noqa: E402
+from pymamo.model import (  # noqa: E402
+    AgentSteadyState,
+    Model,
+    SteadyState,
+    SteadyStateError,
+)
 from pymamo.processes import RouwenhorstAR1Process  # noqa: E402
 from pymamo.solution import (  # noqa: E402
     SolutionStatus,
@@ -32,9 +37,10 @@ from pymamo.solvers import (  # noqa: E402
 from pymamo.taste_shocks import ExtremeValueTasteShocks  # noqa: E402
 
 __all__ = [
+    "AgentSteadyState",
+    "Agents",
     "BlanchardKahnError",
     "ExtremeValueTasteShocks",
-    "Households",
     "IrregSpacedGrid",
     "LinSpacedGrid",
     "LinearSystem",

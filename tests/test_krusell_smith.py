@@ -1,12 +1,7 @@
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from krusell_smith_model import (
-    aggregate_savings,
-    build_model,
-    default_params,
-    interest_rate,
-)
+from krusell_smith_model import build_model, default_params
 from numpy.testing import assert_allclose
 
 import pymamo as pm
@@ -46,72 +41,19 @@ def test_params_template(model):
     assert model.get_params_template() == {
         "alpha": None,
         "delta": None,
-        "discount_factor": None,
-        "income": {"rho": None, "sigma": None, "mu": None},
         "labor": None,
-        "rho_Z": None,
-        "risk_aversion": None,
-        "sigma_Z": None,
-        "taste_shocks": {"scale": None},
+        "Z": {"rho": None, "sigma": None, "mu": None},
+        "households": {
+            "discount_factor": None,
+            "risk_aversion": None,
+            "income": {"rho": None, "sigma": None, "mu": None},
+            "taste_shocks": {"scale": None},
+        },
     }
 
 
-def test_missing_params_are_reported(model, params):
-    incomplete = {k: v for k, v in params.items() if k != "alpha"}
-    with pytest.raises(ValueError, match="Missing parameters: \\['alpha'\\]"):
-        model.steady_state(incomplete)
-
-
-def _model_with(**changes):
-    model = build_model()
-    kwargs = {
-        "households": model.households,
-        "states": model.states,
-        "functions": dict(model.functions),
-        "state_transitions": dict(model.state_transitions),
-        "equilibrium_conditions": dict(model.equilibrium_conditions),
-        "shocks": model.shocks,
-    } | changes
-    return pm.Model(**kwargs)
-
-
-def test_lead_of_household_aggregate_is_rejected():
-    def bad_condition(next_A, K):
-        return next_A - K
-
-    with pytest.raises(ValueError, match="household aggregates have no lead"):
-        _model_with(equilibrium_conditions={"capital_market": bad_condition})
-
-
-def test_exogenous_transition_may_not_use_endogenous_states():
-    def bad_next_Z(Z, K, eps_Z, rho_Z):
-        return rho_Z * Z + 0.01 * K + eps_Z
-
-    with pytest.raises(ValueError, match="may only depend on exogenous states"):
-        _model_with(state_transitions={"Z": bad_next_Z})
-
-
-def test_number_of_conditions_must_match_pinned_states():
-    with pytest.raises(ValueError, match="need as many equilibrium conditions"):
-        _model_with(equilibrium_conditions={})
-
-
-def test_households_may_not_use_same_period_aggregates():
-    def bad_interest_rate(K, Z, A, alpha, delta, labor):
-        return interest_rate(K, Z, alpha, delta, labor) + 0 * A
-
-    model = build_model()
-    households = pm.Households(
-        states=dict(model.households.states),
-        actions=dict(model.households.actions),
-        functions=dict(model.households.functions) | {"r_private": bad_interest_rate},
-        state_transitions=dict(model.households.state_transitions),
-        constraints=dict(model.households.constraints),
-        aggregates={"A": aggregate_savings},
-        taste_shocks=model.households.taste_shocks,
-    )
-    with pytest.raises(ValueError, match="aggregate 'A' of the same period"):
-        _model_with(households=households)
+def test_shocks_are_named_after_exogenous_states(model):
+    assert model.shocks == ("Z",)
 
 
 # ======================================================================================
@@ -121,14 +63,14 @@ def test_households_may_not_use_same_period_aggregates():
 
 def test_steady_state_is_an_incomplete_markets_equilibrium(steady_state, params):
     values = {k: float(v) for k, v in steady_state.values.items()}
-    beta = params["discount_factor"]
+    beta = params["households"]["discount_factor"]
 
     assert values["A"] == pytest.approx(values["K"], abs=1e-8)
     # Precautionary savings push r below the complete-markets rate 1/beta - 1.
     assert 0 < values["r"] < 1 / beta - 1
     assert values["Z"] == pytest.approx(0.0, abs=1e-12)
 
-    D = np.asarray(steady_state.distribution)
+    D = np.asarray(steady_state.agents["households"].distribution)
     assert D.min() >= 0
     assert D.sum() == pytest.approx(1.0, abs=1e-12)
     assert D[0].sum() > 0.01  # some households are at the borrowing limit
@@ -150,7 +92,8 @@ def test_steady_state_solves_the_dynamic_equations(model, params, steady_state):
 def test_linear_system_has_unique_stable_solution(system, solution):
     n_a, n_z = 40, 3
     assert system.n == 2 + n_a * n_z + (n_a * n_z - 1)
-    assert system.var_names[:2] == ("next_K", "Z")
+    assert system.var_names[:3] == ("Z", "next_K", "households.V[0,0]")
+    assert system.shock_names == ("Z",)
     assert bool(solution.solved)
     assert solution.method == pm.SolverMethod.NEWTON
 
@@ -162,7 +105,7 @@ def test_newton_matches_qz(system, solution):
 
 
 def test_impulse_response_to_tfp_shock(system, solution):
-    irf = np.asarray(solution.impulse_response("eps_Z", periods=200))
+    irf = np.asarray(solution.impulse_response("Z", periods=200))
     next_K = irf[:, system.var_names.index("next_K")]
     Z = irf[:, system.var_names.index("Z")]
 

@@ -13,6 +13,34 @@ solution = pymamo.solve(system)  # cyclic reduction + Newton on the GPU, QZ fall
 solution.P, solution.Q  # x_t = P x_{t-1} + Q eps_t
 ```
 
+Models are defined with Python functions wired by argument name, as in
+[pylcm](https://github.com/OpenSourceEconomics/pylcm), and can contain any number of
+heterogeneous agent blocks. A Krusell-Smith economy:
+
+```python
+households = pymamo.Agents(
+    states={"assets": asset_grid, "income": pymamo.RouwenhorstAR1Process(n_points=7)},
+    actions={"savings": asset_grid},
+    functions={"utility": utility, "consumption": consumption},
+    state_transitions={"assets": next_assets},
+    constraints={"positive_consumption": positive_consumption},
+    aggregates={"A": aggregate_savings},
+    taste_shocks=pymamo.ExtremeValueTasteShocks(),
+)
+model = pymamo.Model(
+    agents={"households": households},
+    functions={"r": interest_rate, "w": wage},
+    laws_of_motion={"K": next_K, "Z": pymamo.RouwenhorstAR1Process()},
+    unknowns=(),  # variables pinned down by equilibrium_conditions
+    equilibrium_conditions={},  # may use leads, e.g. next_C
+)
+steady_state = model.steady_state(params, initial_guess={"K": 5.0})
+solution = pymamo.solve(model.linearize(params, steady_state))
+```
+
+Parameters are nested like in pylcm: `model.get_params_template()` lists each agent
+block's parameters under its name; a value at the top level applies to every block.
+
 ## Developing
 
 We use [pixi](https://pixi.sh/latest/) for the development environment:
