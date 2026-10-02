@@ -85,6 +85,8 @@ pytest = "*"
 pytest-xdist = "*"
 [tool.pixi.feature.tests.tasks]
 tests = { cmd = "pytest tests", env = { XLA_PYTHON_CLIENT_PREALLOCATE = "false" } }
+[tool.pixi.tasks]
+benchmarks = { cmd = "python benchmarks/run.py", env = { XLA_PYTHON_CLIENT_PREALLOCATE = "false" } }
 [tool.pixi.environments]
 cuda12 = { features = [ "cuda12" ], solve-group = "cuda12" }
 cuda13 = { features = [ "cuda13" ], solve-group = "cuda13" }
@@ -118,6 +120,14 @@ extend-ignore = [
   "TC003",   # Move standard library import into a type-checking block
   "TRY003",  # Long messages outside exception class
 ]
+per-file-ignores."benchmarks/*" = [
+  "ANN",     # Annotations
+  "D",       # Docstrings
+  "INP001",  # Implicit namespace package
+  "PLR2004", # Magic values in comparison
+  "S603",    # subprocess call
+  "T201",    # print
+]
 per-file-ignores."tests/*" = [
   "ANN",     # Annotations
   "D",       # Docstrings
@@ -125,7 +135,7 @@ per-file-ignores."tests/*" = [
   "PLR2004", # Magic values in comparison
   "S101",    # Use of assert
 ]
-isort.known-first-party = [ "pymamo", "tests" ]
+isort.known-first-party = [ "models", "pymamo", "tests" ]
 pydocstyle.convention = "google"
 
 [tool.pytest]

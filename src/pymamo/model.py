@@ -83,6 +83,9 @@ class SteadyState:
     x: Array
     """The steady state as the variable vector of the `LinearSystem`."""
 
+    n_iter: Array
+    """Newton steps on the aggregates that the solve took."""
+
 
 class _AgentOutcome(NamedTuple):
     period: AgentPeriod
@@ -224,7 +227,7 @@ class Model:
                 ),
             ]
         )
-        return SteadyState(values=values, agents=agents, x=x)
+        return SteadyState(values=values, agents=agents, x=x, n_iter=out["n_iter"])
 
     def residual_function(
         self, params: Params, steady_state: SteadyState

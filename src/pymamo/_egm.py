@@ -101,9 +101,7 @@ class EGMKernel(AgentKernel):
             k: v for k, v in agents.functions.items() if k != INVERSE_MARGINAL_UTILITY
         }
         self._utility = dags.concatenate_functions(functions, targets="utility")
-        self._resources = dags.concatenate_functions(
-            functions, targets=self.resources
-        )
+        self._resources = dags.concatenate_functions(functions, targets=self.resources)
         self._transition = agents.state_transitions[self.endogenous]
         self._inverse = agents.functions.get(INVERSE_MARGINAL_UTILITY)
         if self._inverse is not None:
@@ -182,9 +180,7 @@ class EGMKernel(AgentKernel):
         (`custom_root`), not from the iterations.
         """
         prepared = self._prepare(grid, external)
-        guess = self._marginal_value(
-            grid, external, prepared, 0.1 * prepared.resources
-        )
+        guess = self._marginal_value(grid, external, prepared, 0.1 * prepared.resources)
         start = jnp.where(jnp.isnan(initial), guess, initial)
 
         def residual(Va: Array) -> Array:
@@ -193,9 +189,7 @@ class EGMKernel(AgentKernel):
         def solve(_residual: Callable, Va0: Array) -> tuple[Array, Array]:
             return self._iterate(grid, external, prepared, Va0, tol=tol)
 
-        return jax.lax.custom_root(
-            residual, start, solve, _tangent_solve, has_aux=True
-        )
+        return jax.lax.custom_root(residual, start, solve, _tangent_solve, has_aux=True)
 
     def stationary_distribution(
         self,
@@ -293,9 +287,7 @@ class EGMKernel(AgentKernel):
         n_a, n_z = grid.shape
 
         def resources(a: Array, exogenous: Mapping) -> Array:
-            return _call(
-                self._resources, {**external, **exogenous, self.endogenous: a}
-            )
+            return _call(self._resources, {**external, **exogenous, self.endogenous: a})
 
         a = jnp.broadcast_to(grid.endogenous[:, None], (n_a, n_z)).ravel()
         values, slopes = jax.vmap(jax.value_and_grad(resources))(
@@ -338,9 +330,7 @@ class EGMKernel(AgentKernel):
         values = jax.vmap(inverse)(marginal_utility.ravel(), exogenous)
         return values.reshape(marginal_utility.shape)
 
-    def _numeric_inverse(
-        self, external: Mapping
-    ) -> Callable[[Array, Mapping], Array]:
+    def _numeric_inverse(self, external: Mapping) -> Callable[[Array, Mapping], Array]:
         """Newton's method on log u'(exp(y)) = log m, which is linear in y for
         CRRA utility, followed by one corrector step: the iterations are not
         differentiated, and the corrector gives the implicit derivative
@@ -399,7 +389,8 @@ class EGMKernel(AgentKernel):
 def _exogenous_points(grid: EGMGrid, shape: tuple[int, int]) -> dict[str, Array]:
     """Exogenous state values, broadcast to `shape` (..., n_z) and flattened."""
     return {
-        n: jnp.broadcast_to(v[None, :], shape).ravel() for n, v in grid.exogenous.items()
+        n: jnp.broadcast_to(v[None, :], shape).ravel()
+        for n, v in grid.exogenous.items()
     }
 
 

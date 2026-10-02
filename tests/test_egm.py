@@ -100,7 +100,9 @@ def test_closed_form_inverse_marginal_utility_gives_same_solution(params):
     """For log utility, (u')^{-1}(m) = 1 / m; the numerical inverse must agree."""
     households = build_egm_households(
         n_assets=100,
-        functions={"inverse_marginal_utility": lambda marginal_utility: 1 / marginal_utility},
+        functions={
+            "inverse_marginal_utility": lambda marginal_utility: 1 / marginal_utility
+        },
     )
     closed_form = EGMKernel(households)
     numerical = EGMKernel(build_egm_households(n_assets=100))
@@ -157,4 +159,7 @@ def test_transition_may_only_use_savings():
 def test_grid_search_needs_taste_shocks():
     households = build_egm_households(n_assets=20)
     with pytest.raises(ValueError, match="Grid search needs taste_shocks"):
-        _egm_households(solver=pm.GridSearch(), actions={"consumption": households.solver.savings_grid})
+        _egm_households(
+            solver=pm.GridSearch(),
+            actions={"consumption": households.solver.savings_grid},
+        )
