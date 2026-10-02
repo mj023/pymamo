@@ -14,13 +14,15 @@ extrapolated) in a'; mass at a' is split between the two neighbouring grid point
 """
 
 import dataclasses
-from collections.abc import Mapping
+import functools
+from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
 import dags
 import jax
 import jax.numpy as jnp
 import jax.scipy.sparse.linalg
+import numpy as np
 from jax import Array
 
 from pymamo.agents import Agents
@@ -246,13 +248,12 @@ class AgentKernel:
         lower = expected[prepared.index, z]
         upper = expected[prepared.index + 1, z]
         continuation = lower + prepared.t * (upper - lower)
-        W = jnp.where(
-            prepared.feasible,
-            prepared.choices["utility"] + prepared.discount_factor * continuation,
-            -jnp.inf,
-        )
-        V = scale * jax.scipy.special.logsumexp(W / scale, axis=-1)
-        probabilities = jax.nn.softmax(W / scale, axis=-1)
+        W = prepared.choices["utility"] + prepared.discount_factor * continuation
+        # Mask after scaling: -inf / scale would make the derivative with respect
+        # to the scale inf * 0 = nan at infeasible choices.
+        logits = jnp.where(prepared.feasible, W / scale, -jnp.inf)
+        V = scale * jax.scipy.special.logsumexp(logits, axis=-1)
+        probabilities = jax.nn.softmax(logits, axis=-1)
         return V, probabilities
 
     def period(
@@ -307,6 +308,25 @@ class AgentKernel:
         tol: float,
         max_iter: int,
     ) -> tuple[Array, Array]:
+        """The root of T(V) - V; returns (V, converged).
+
+        Derivatives (with respect to prices and parameters, through `external`)
+        come from the implicit function theorem, (I - T'(V)) dV = dT, not from
+        differentiating the iterations; see `_value_function_jvp`.
+        """
+        prepared = self.prepare(grid, external)
+        return _value_function(self, grid, prepared, initial, scale, tol, max_iter)
+
+    def _newton_value_function(
+        self,
+        grid: AgentGrid,
+        prepared: AgentChoices,
+        initial: Array,
+        *,
+        scale: Array,
+        tol: float,
+        max_iter: int,
+    ) -> tuple[Array, Array]:
         """Newton's method on V - T(V) = 0; returns (V, converged).
 
         With taste shocks, the Bellman operator T is smooth, with derivative
@@ -317,7 +337,6 @@ class AgentKernel:
         needs products with T'(V) (GMRES needed several times more of them).
         Convergence: max |T(V) - V| <= tol.
         """
-        prepared = self.prepare(grid, external)
 
         def not_done(state: tuple[Array, Array, Array]) -> Array:
             _, change, it = state
@@ -357,10 +376,48 @@ class AgentKernel:
         tol: float,
         max_iter: int,
     ) -> tuple[Array, Array]:
-        """Forward iteration from `initial`; returns (D, converged).
+        """The stationary distribution; returns (D, converged).
 
-        The transition is built once, so each step is a matrix product."""
+        D is the root of f(D) = Lambda' D - D - (sum(D) - 1) / N: at a root,
+        summing over all N cells gives sum(D) = 1, and then D is stationary. The
+        last term also makes the Jacobian of f non-singular (Lambda' - I alone
+        is singular, by mass conservation), as the implicit function theorem
+        requires. f is affine, so the root is found by BiCGStab, starting from
+        `initial`, then made non-negative and polished by forward iteration until
+        the change is at most `tol`.
+        """
         lottery = self.lottery(grid, period)
+        n_cells = grid.shape[0] * grid.shape[1]
+
+        def residual(D: Array) -> Array:
+            return _apply_forward(lottery, D, grid) - D - (D.sum() - 1.0) / n_cells
+
+        def solve(f: Callable, D0: Array) -> tuple[Array, Array]:
+            constant = f(jnp.zeros_like(D0))
+            D, _ = jax.scipy.sparse.linalg.bicgstab(
+                lambda D: f(D) - constant, -constant, x0=D0, tol=1e-13, atol=0.0
+            )
+            # The Krylov solution can have entries of order -1e-15 where the
+            # mass is zero; forward iteration keeps D non-negative from here.
+            D = jnp.maximum(D, 0.0)
+            return self._iterate_distribution(
+                grid, lottery, D / D.sum(), tol=tol, max_iter=max_iter
+            )
+
+        return jax.lax.custom_root(
+            residual, initial, solve, _tangent_solve, has_aux=True
+        )
+
+    def _iterate_distribution(
+        self,
+        grid: AgentGrid,
+        lottery: Array,
+        initial: Array,
+        *,
+        tol: float,
+        max_iter: int,
+    ) -> tuple[Array, Array]:
+        """Forward iteration from `initial`; returns (D, converged)."""
 
         def not_done(state: tuple[Array, Array, Array]) -> Array:
             _, change, it = state
@@ -379,6 +436,108 @@ class AgentKernel:
             not_done, step, (initial, jnp.asarray(jnp.inf), jnp.asarray(0))
         )
         return D, change <= tol
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _value_function(
+    kernel: AgentKernel,
+    grid: AgentGrid,
+    prepared: AgentChoices,
+    initial: Array,
+    scale: Array,
+    tol: Array,
+    max_iter: Array,
+) -> tuple[Array, Array]:
+    return kernel._newton_value_function(  # noqa: SLF001
+        grid, prepared, initial, scale=scale, tol=tol, max_iter=max_iter
+    )
+
+
+@_value_function.defjvp
+def _value_function_jvp(
+    kernel: AgentKernel, primals: tuple, tangents: tuple
+) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
+    """Implicit differentiation of V = T(V): (I - T'(V)) dV = dT, where dT is the
+    change of T at the fixed V. `jax.lax.custom_root` would apply T' as a full
+    jvp of the Bellman operator; the explicit matrix of choice probabilities
+    and interpolation weights is far cheaper. The solve is a
+    `custom_linear_solve` with a transpose, so reverse mode works as well."""
+    grid, prepared, initial, scale, tol, max_iter = primals
+    grid_dot, prepared_dot, _, scale_dot, _, _ = tangents
+    V, converged = _value_function(
+        kernel, grid, prepared, initial, scale, tol, max_iter
+    )
+
+    def bellman_at_root(
+        grid: AgentGrid, prepared: AgentChoices, scale: Array
+    ) -> tuple[Array, Array]:
+        return kernel.bellman(grid, prepared, V, scale=scale)
+
+    (_, probabilities), (rhs, _) = jax.jvp(
+        bellman_at_root, (grid, prepared, scale), (grid_dot, prepared_dot, scale_dot)
+    )
+    weights = _choice_matrix(
+        prepared.index, 1.0 - prepared.t, probabilities * prepared.discount_factor
+    )
+
+    def newton_matrix(H: Array) -> Array:
+        return H - jnp.einsum("ijl,lj->ij", weights, H @ grid.transition.T)
+
+    V_dot = _linear_solve(newton_matrix, rhs)
+    return (V, converged), (V_dot, np.zeros(converged.shape, jax.dtypes.float0))
+
+
+def _tangent_solve(linearized: Callable[[Array], Array], rhs: Array) -> Array:
+    """Solve linearized(x) = rhs, for the derivatives of a root (custom_root)."""
+    return _linear_solve(linearized, rhs)
+
+
+def _linear_solve(matvec: Callable[[Array], Array], rhs: Array) -> Array:
+    """Solve matvec(x) = rhs, for implicit derivatives.
+
+    Wrapped in `custom_linear_solve` with an explicit transpose, without which
+    JAX cannot transpose the Krylov solver, so reverse mode (`jax.grad`) would
+    fail.
+    """
+    return jax.lax.custom_linear_solve(
+        matvec, rhs, solve=_krylov_solve, transpose_solve=_krylov_solve
+    )
+
+
+def _krylov_solve(
+    matvec: Callable[[Array], Array], b: Array, *, rtol: float = 1e-10
+) -> Array:
+    """BiCGStab, continued by restarted GMRES if it has not converged.
+
+    BiCGStab is fast here but can break down without notice (it does on the
+    transposed systems of reverse mode); GMRES never increases the residual.
+    The fallback is a while loop rather than a `cond`, so that under `vmap`
+    (e.g. in `jacfwd`) it only runs when needed.
+    """
+    target = rtol * jnp.linalg.norm(b)
+    x, _ = jax.scipy.sparse.linalg.bicgstab(matvec, b, tol=rtol, atol=0.0)
+
+    def not_converged(state: tuple[Array, Array]) -> Array:
+        x, it = state
+        error = jnp.linalg.norm(matvec(x) - b)
+        return (error > target) & (it < 20) & ~jnp.isnan(error)  # noqa: PLR2004
+
+    def restart(state: tuple[Array, Array]) -> tuple[Array, Array]:
+        x, it = state
+        x, _ = jax.scipy.sparse.linalg.gmres(
+            matvec,
+            b,
+            x0=x,
+            tol=rtol,
+            atol=0.0,
+            restart=50,
+            maxiter=1,
+            solve_method="incremental",
+        )
+        return x, it + 1
+
+    x, _ = jax.lax.while_loop(not_converged, restart, (x, jnp.asarray(0)))
+    return x
 
 
 def _choice_matrix(index: Array, lower_weight: Array, mass: Array) -> Array:
