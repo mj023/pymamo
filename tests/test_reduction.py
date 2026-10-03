@@ -153,3 +153,55 @@ def test_bayer_luetticke_impulse_response_is_close_to_full(coarse):
         :, full.var_names.index("next_K")
     ]
     assert np.abs(K - expected).max() < 0.02 * np.abs(expected).max()
+
+
+# ======================================================================================
+# Balanced proper orthogonal decomposition
+# ======================================================================================
+
+
+@pytest.fixture(scope="module")
+def full_responses(coarse):
+    _, _, _, full = coarse
+    return np.asarray(pm.solve(full).impulse_response("Z", 200))
+
+
+def _errors(economy, calibration, steady_state, full, responses, method):
+    """The reduced system's size, and the largest errors of the responses of
+    capital and of the marginal value, relative to their peaks."""
+    basis = economy.reduce(calibration, steady_state, method)
+    reduced = economy.linearize(calibration, steady_state, basis=basis)
+    paths = basis.expand(pm.solve(reduced).impulse_response("Z", responses.shape[0]))
+    K = responses[:, full.var_names.index("next_K")]
+    first = full.var_names.index("households.Va[0,0]")
+    Va = responses[:, first : first + N_ASSETS * N_INCOME]
+    reduced_Va = np.asarray(paths["households.Va"]).reshape(Va.shape)
+    return (
+        basis,
+        reduced.n,
+        np.abs(paths["next_K"] - K).max() / np.abs(K).max(),
+        np.abs(reduced_Va - Va).max() / np.abs(Va).max(),
+    )
+
+
+def test_bpod_reproduces_full_impulse_responses(coarse, full_responses):
+    economy, calibration, steady_state, full = coarse
+    basis, n, error_K, error_Va = _errors(
+        economy, calibration, steady_state, full, full_responses, pm.BPOD()
+    )
+    assert n < 0.3 * full.n
+    assert error_K < 1e-5
+    assert error_Va < 1e-5
+    hankel = np.asarray(
+        basis.blocks["households"].diagnostics["hankel_singular_values"]
+    )
+    assert np.all(np.diff(hankel) <= 0)
+
+
+def test_bpod_error_follows_tolerance(coarse, full_responses):
+    economy, calibration, steady_state, full = coarse
+    _, n, error_K, _ = _errors(
+        economy, calibration, steady_state, full, full_responses, pm.BPOD(tol=1e-4)
+    )
+    assert n < 0.15 * full.n
+    assert 1e-6 < error_K < 1e-3

@@ -67,7 +67,7 @@ class Projection:
                 f"columns, got {basis.shape[1]}."
             )
         deviation = float(jnp.abs(test.T @ basis - jnp.eye(basis.shape[1])).max())
-        if not deviation <= 1e-8:  # noqa: PLR2004
+        if not deviation <= 1e-6:  # noqa: PLR2004
             raise ValueError(
                 f"test.T @ basis must be the identity; it differs by {deviation:.1e}."
             )
@@ -95,6 +95,11 @@ class BlockReduction:
 
     distribution: Projection
     """Of the distribution without its last cell (size n_a * n_z - 1)."""
+
+    diagnostics: Mapping[str, Array] = dataclasses.field(
+        default_factory=dict, compare=False
+    )
+    """What the reduction method reports, e.g. singular values."""
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

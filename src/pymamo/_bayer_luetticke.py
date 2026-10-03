@@ -19,6 +19,9 @@ from jax.scipy.fft import dctn, idct
 
 from pymamo.reduction import BlockReduction, Projection, ReductionProblem
 
+_EMPTY = 1e-100
+"""Mass below which a pair of asset cells counts as empty."""
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BayerLuetticke:
@@ -139,7 +142,7 @@ def _fixed_copula(distribution: Array, marginal_points: int | None) -> Projectio
     pair = D[:-1] + D[1:]
     mass = pair.sum(axis=1, keepdims=True)
     income = jnp.where(
-        mass > 1e-100, pair / jnp.where(mass > 1e-100, mass, 1.0), D.sum(axis=0)
+        mass > _EMPTY, pair / jnp.where(mass > _EMPTY, mass, 1.0), D.sum(axis=0)
     )  # (n_a - 1, n_z)
 
     knots = (

@@ -43,10 +43,14 @@ each block's variables by a few coefficients before linearization, so the full
 Jacobians are never formed:
 
 ```python
-basis = model.reduce(params, steady_state, pymamo.BayerLuetticke())
+basis = model.reduce(params, steady_state, pymamo.BPOD())
 system = model.linearize(params, steady_state, basis=basis)
 paths = basis.expand(pymamo.solve(system).impulse_response("Z", 40))  # on the grid
 ```
+
+`pymamo.BPOD()` keeps what the aggregates respond to, by balanced truncation, with
+errors of the order of its `tol`; `pymamo.BayerLuetticke()` is the method of Bayer and
+Luetticke (2020), with a fixed copula.
 
 Parameters are nested like in pylcm: `model.get_params_template()` lists each agent
 block's parameters under its name; a value at the top level applies to every block.

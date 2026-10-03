@@ -7,6 +7,7 @@ import jax
 jax.config.update("jax_enable_x64", True)  # noqa: FBT003
 
 from pymamo._bayer_luetticke import BayerLuetticke  # noqa: E402
+from pymamo._bpod import BPOD  # noqa: E402
 from pymamo.agent_solvers import EGM, GridSearch, LiquidMargin  # noqa: E402
 from pymamo.agents import Agents  # noqa: E402
 from pymamo.exceptions import (  # noqa: E402
@@ -45,6 +46,7 @@ from pymamo.solvers import (  # noqa: E402
 from pymamo.taste_shocks import ExtremeValueTasteShocks  # noqa: E402
 
 __all__ = [
+    "BPOD",
     "EGM",
     "AgentSteadyState",
     "Agents",
