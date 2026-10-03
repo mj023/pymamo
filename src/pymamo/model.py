@@ -46,6 +46,14 @@ from pymamo.exceptions import PymamoError
 from pymamo.linear_system import LinearSystem
 from pymamo.linearize import linearize
 from pymamo.processes import Process
+from pymamo.reduction import (
+    BlockLayout,
+    Layout,
+    ReducedBasis,
+    ReductionMethod,
+    ReductionProblem,
+    check_block_structure,
+)
 
 
 class SteadyStateError(PymamoError):
@@ -309,31 +317,72 @@ class Model:
 
         return F
 
-    def linearize(self, params: Params, steady_state: SteadyState) -> LinearSystem:
+    def reduce(
+        self, params: Params, steady_state: SteadyState, method: ReductionMethod
+    ) -> ReducedBasis:
+        """Reduced coordinates for the agent blocks, for `linearize`.
+
+        Checks first that the residuals have the block structure reduction
+        methods rely on (`pymamo.reduction.check_block_structure`).
+
+        """
+        residuals = self.residual_function(params, steady_state)
+        layout = self._layout(steady_state)
+        check_block_structure(residuals, steady_state.x, len(self.shocks), layout)
+        problem = ReductionProblem(
+            residuals=residuals,
+            steady_state=steady_state.x,
+            n_shocks=len(self.shocks),
+            layout=layout,
+            agents=steady_state.agents,
+        )
+        return ReducedBasis(layout=layout, blocks=method(problem))
+
+    def linearize(
+        self,
+        params: Params,
+        steady_state: SteadyState,
+        *,
+        basis: ReducedBasis | None = None,
+    ) -> LinearSystem:
         """First-order approximation around the steady state.
 
         Variable names follow the storage timing of `residual_function`:
         endogenous states and distributions appear as `next_<name>`; agent
         entries are prefixed with the block name.
 
+        Args:
+            params: Parameters; see `get_params_template`.
+            steady_state: The result of `steady_state`.
+            basis: Reduced coordinates for the agent blocks (see `reduce`). The
+                residuals are reduced before they are differentiated, so the
+                full Jacobians are never formed. Agent variables are then named
+                `<block>.<backward>_mode[k]` and
+                `<block>.next_distribution_mode[k]`; `basis.expand` maps
+                results back to the grid.
+
         """
-        structure = self._structure
-        names = [
-            *structure.exogenous_states,
-            *(f"next_{k}" for k in structure.endogenous_states),
-            *structure.unknowns,
-            *structure.leads,
-        ]
-        for block, agents in steady_state.agents.items():
-            n_a, n_z = agents.grid.shape
-            cells = [f"{i},{j}" for i in range(n_a) for j in range(n_z)]
-            backward = structure.kernels[block].backward_name
-            names += [f"{block}.{backward}[{c}]" for c in cells]
-            names += [f"{block}.next_distribution[{c}]" for c in cells[:-1]]
+        residuals = self.residual_function(params, steady_state)
+        layout = self._layout(steady_state)
+        if basis is None:
+            return linearize(
+                residuals,
+                steady_state.x,
+                var_names=layout.var_names,
+                shock_names=self.shocks,
+            )
+        if basis.layout != layout:
+            raise ValueError(
+                "The basis was built for different variables than this model and "
+                f"steady state have: {basis.layout} instead of {layout}."
+            )
+        reduced, reduced_steady_state = basis.residual_function(
+            residuals, steady_state.x
+        )
         return linearize(
-            self.residual_function(params, steady_state),
-            steady_state.x,
-            var_names=names,
+            reduced,
+            reduced_steady_state,
+            var_names=basis.var_names,
             shock_names=self.shocks,
         )
 
@@ -345,6 +394,24 @@ class Model:
     def _searched(self) -> tuple[str, ...]:
         """Variables the steady-state root-finder solves for."""
         return (*self._structure.endogenous_states, *self._structure.unknowns)
+
+    def _layout(self, steady_state: SteadyState) -> Layout:
+        structure = self._structure
+        return Layout(
+            aggregates=(
+                *structure.exogenous_states,
+                *(f"next_{k}" for k in structure.endogenous_states),
+                *structure.unknowns,
+                *structure.leads,
+            ),
+            blocks={
+                block: BlockLayout(
+                    backward_name=structure.kernels[block].backward_name,
+                    shape=tuple(agents.grid.shape),
+                )
+                for block, agents in steady_state.agents.items()
+            },
+        )
 
     def _build_grids(self, block_params: Mapping[str, Mapping]) -> dict[str, AgentGrid]:
         return {

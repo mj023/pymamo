@@ -24,6 +24,12 @@ from pymamo.model import (  # noqa: E402
     SteadyStateError,
 )
 from pymamo.processes import RouwenhorstAR1Process  # noqa: E402
+from pymamo.reduction import (  # noqa: E402
+    BlockReduction,
+    Projection,
+    ReducedBasis,
+    ReductionProblem,
+)
 from pymamo.solution import (  # noqa: E402
     SolutionStatus,
     SolverMethod,
@@ -42,6 +48,7 @@ __all__ = [
     "AgentSteadyState",
     "Agents",
     "BlanchardKahnError",
+    "BlockReduction",
     "ExtremeValueTasteShocks",
     "GridSearch",
     "IrregSpacedGrid",
@@ -50,7 +57,10 @@ __all__ = [
     "LiquidMargin",
     "LogSpacedGrid",
     "Model",
+    "Projection",
     "PymamoError",
+    "ReducedBasis",
+    "ReductionProblem",
     "RouwenhorstAR1Process",
     "SolutionStatus",
     "SolverError",

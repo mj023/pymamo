@@ -38,6 +38,16 @@ steady_state = model.steady_state(params, initial_guess={"K": 5.0})
 solution = pymamo.solve(model.linearize(params, steady_state))
 ```
 
+With fine agent grids the full system is too large to solve. A `ReducedBasis` replaces
+each block's variables by a few coefficients before linearization, so the full
+Jacobians are never formed:
+
+```python
+basis = model.reduce(params, steady_state, method)
+system = model.linearize(params, steady_state, basis=basis)
+paths = basis.expand(pymamo.solve(system).impulse_response("Z", 40))  # on the grid
+```
+
 Parameters are nested like in pylcm: `model.get_params_template()` lists each agent
 block's parameters under its name; a value at the top level applies to every block.
 

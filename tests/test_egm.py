@@ -170,7 +170,8 @@ def test_implicit_derivatives_match_finite_difference(model, params):
     reverse = float(jax.jit(jax.grad(savings))(0.01))
     assert forward > 0
     assert forward == pytest.approx(finite_difference, rel=1e-4)
-    assert reverse == pytest.approx(forward, rel=1e-8)
+    # Scatter-adds on the GPU are not deterministic: the two differ by ~1e-8.
+    assert reverse == pytest.approx(forward, rel=1e-7)
 
 
 def test_closed_form_inverse_marginal_utility_gives_same_solution(params):
