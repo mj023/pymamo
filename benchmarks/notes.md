@@ -174,6 +174,49 @@ Later calls (first call excluded) before and after the recompilation fix:
 | small | BPOD 1e-6 | 135 | 5.0 → 1.5 s | 1.1 → 0.0 s | 0.0 → 0.0 s |
 | hd | BPOD 1e-6 | 137 | 33.3 → 22.3 s | 2.4 → 0.9 s | 0.0 → 0.0 s |
 
+## Linearization: BPOD's accuracy floor
+
+On `200x7`, BPOD's error in the response of capital stops following its
+tolerance below 1e-6: it is 2.3e-7 at tol 1e-8 in the benchmark. A
+diagnosis (all on `200x7`, errors relative to the peak response):
+
+- **Not the reference.** Two more Newton steps on the full solution change
+  the response of capital by 7e-11.
+- **Not the random sketch or the horizon.** With exact snapshots (a sketch as
+  large as the snapshot matrix) and a 1,200-period horizon the error is still
+  about 1e-7. Between seeds and sketch sizes it varies from 4e-8 to 4e-7 with
+  the same number of directions.
+- **Not the marginal value.** Its basis at tol 1e-11 combined with the
+  distribution's at 1e-8 gives the same error as both at 1e-8.
+- **The distribution's balanced basis.** Without the sketch:
+
+  | tol | Distribution directions | Error K |
+  |---|---|---|
+  | 1e-8 | 35 | 2.2e-7 |
+  | 1e-9 | 42 | 1.5e-7 |
+  | 1e-10 | 49 | 3.0e-7 |
+  | 1e-11 | 56 | 1.4e-5 |
+
+  The distribution's basis at 1e-11 with the marginal value's at 1e-8 gives
+  1.4e-5 as well.
+- **The oblique projection is needed.** Projecting the distribution's rows on
+  the basis itself (Galerkin) instead of on the observable directions gives
+  errors of 5e-2 to 5e-1.
+
+The likely explanation, not verified: directions whose Hankel singular values
+are below about 1e-8 of the largest are computed from information near
+rounding, and the oblique projection amplifies their errors. In float64 this
+puts a floor of about 1e-7 under the error in the aggregates on `200x7`
+(`100x7` reaches 2e-8), and asking for more directions makes it worse. The
+default tol of 1e-6 is above it.
+
+How Bayer, Born and Luetticke (2024) would compare: their first stage is our
+`BayerLuetticke` with the copula perturbed on a sparse grid instead of fixed.
+That removes the fixed copula's floor of about 1e-2 by an amount we have not
+measured; their second stage (principal components of the first stage's
+solution) can only make the model smaller, not more accurate. Their
+projections are Galerkin, so better conditioned, but at a far larger error.
+
 ## Open ideas
 
 - **Tolerances.** The steady state's are four orders of magnitude stricter
@@ -184,6 +227,12 @@ Later calls (first call excluded) before and after the recompilation fix:
 - **Larger sketches on `hd`.** At tol 1e-8, BPOD needs nearly 200 directions
   for the marginal value, the limit of its default sketch; a larger sketch
   does not fit next to everything else in 8 GB.
+- **A guard for BPOD's floor:** keep no distribution directions below a noise
+  threshold (e.g. 1e-9 of the largest Hankel singular value) and warn when tol
+  asks for more; confirm the explanation by measuring the angle between the
+  reachable and observable subspaces.
+- **A perturbed copula for `BayerLuetticke`,** as in Bayer, Born and Luetticke
+  (2024), to measure how close it gets to BPOD.
 - **Reusing a basis across parameters,** as Bayer, Born and Luetticke do for
   estimation: a basis whose size depends on the parameters changes the shapes
   of the linear system, which recompiles linearization and solve.

@@ -18,8 +18,8 @@ import jax
 import numpy as np
 
 import pymamo as pm
-from pymamo.reduction import ReductionMethod
 from models import SIZES, model, params
+from pymamo.reduction import ReductionMethod
 
 PERIODS = 300
 
@@ -55,7 +55,9 @@ def run(args: argparse.Namespace) -> dict:
             del basis, system, solution  # noqa: F821
         start = time.perf_counter()
         basis = (
-            None if method is None else economy.reduce(calibration, steady_state, method)
+            None
+            if method is None
+            else economy.reduce(calibration, steady_state, method)
         )
         reduced = time.perf_counter()
         system = economy.linearize(

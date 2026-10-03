@@ -37,27 +37,21 @@ def linearize(
             through every agent array, so all columns at once do not fit.
 
     """
-    x_ss = jnp.asarray(steady_state)
-    eps_ss = jnp.zeros(len(shock_names), dtype=x_ss.dtype)
-    # As an argument of the compiled functions, the arrays a `Partial` binds are
+    # As an argument of the compiled function, the arrays a `Partial` binds are
     # inputs rather than constants embedded in the program.
     if not isinstance(residuals, jax.tree_util.Partial):
         residuals = jax.tree_util.Partial(residuals)
-
+    max_residual, (C, B, A, D) = _linearize(
+        residuals, steady_state, n_shocks=len(shock_names), chunk_size=chunk_size
+    )
     if steady_state_tol is not None:
-        max_residual = float(
-            jnp.abs(_evaluate(residuals, x_ss, x_ss, x_ss, eps_ss)).max()
-        )
+        max_residual = float(max_residual)
         if not max_residual <= steady_state_tol:
             raise ValueError(
                 f"The steady state does not satisfy the residuals: "
                 f"max |F(x_ss, x_ss, x_ss, 0)| = {max_residual:.3e} > "
                 f"{steady_state_tol:.1e}."
             )
-
-    C, B, A, D = _jacobians(
-        residuals, (x_ss, x_ss, x_ss, eps_ss), chunk_size=chunk_size
-    )
     return LinearSystem(
         A=A,
         B=B,
@@ -68,18 +62,22 @@ def linearize(
     )
 
 
-@jax.jit
-def _evaluate(residuals: Residuals, *args: Array) -> Array:
-    return residuals(*args)
+@functools.partial(jax.jit, static_argnames=("n_shocks", "chunk_size"))
+def _linearize(
+    residuals: Residuals, steady_state: Array, *, n_shocks: int, chunk_size: int
+) -> tuple[Array, list[Array]]:
+    """max |F(x_ss, x_ss, x_ss, 0)| and the Jacobians, in one compiled function."""
+    x_ss = jnp.asarray(steady_state)
+    eps_ss = jnp.zeros(n_shocks, dtype=x_ss.dtype)
+    return _jacobians(residuals, (x_ss, x_ss, x_ss, eps_ss), chunk_size=chunk_size)
 
 
-@functools.partial(jax.jit, static_argnames="chunk_size")
 def _jacobians(
     residuals: Residuals, primals: tuple[Array, ...], *, chunk_size: int
-) -> list[Array]:
-    """Jacobian of `residuals` with respect to each argument, in chunks of
-    columns: linearize once per argument, then apply the linear map to blocks of
-    unit vectors one after the other."""
+) -> tuple[Array, list[Array]]:
+    """max |residuals(*primals)|, and the Jacobian of `residuals` with respect to
+    each argument, in chunks of columns: linearize once per argument, then
+    apply the linear map to blocks of unit vectors one after the other."""
     jacobians = []
     for position, primal in enumerate(primals):
 
@@ -90,6 +88,7 @@ def _jacobians(
 
         n = primal.shape[0]
         out, linear = jax.linearize(partial, primal)
+        max_residual = jnp.abs(out).max()
         if n == 0:
             jacobians.append(jnp.zeros((out.shape[0], 0), out.dtype))
             continue
@@ -103,4 +102,4 @@ def _jacobians(
 
         blocks = jax.lax.map(columns, indices)
         jacobians.append(blocks.reshape(-1, out.shape[0])[:n].T)
-    return jacobians
+    return max_residual, jacobians

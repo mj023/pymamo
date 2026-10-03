@@ -171,9 +171,10 @@ class Layout:
 class ReducedBasis:
     """Reduced coordinates of every agent block of a model.
 
-    The reduced variable vector stacks the aggregate variables, as in the full
-    vector, then per block the coefficients of its backward variable and of its
-    distribution. The reduced steady state has all coefficients zero.
+    The reduced variable vector holds deviations from the steady state: the
+    aggregate variables, as in the full vector, then per block the coefficients
+    of its backward variable and of its distribution. The reduced steady state
+    is zero.
 
     """
 
@@ -228,7 +229,8 @@ class ReducedBasis:
     def residual_function(
         self, residuals: Residuals, steady_state: Array
     ) -> tuple[Residuals, Array]:
-        """The residuals in reduced coordinates, and the reduced steady state.
+        """The residuals in reduced coordinates (deviations from the steady
+        state), and the reduced steady state, zero.
 
         Args:
             residuals: F(x_lag, x, x_lead, eps) on the full variable vector.
@@ -245,10 +247,6 @@ class ReducedBasis:
             )
             for r in self.blocks.values()
         )
-        aggregates_ss = self.layout.split(x_ss)[0]
-        xi_ss = jnp.concatenate(
-            [aggregates_ss, jnp.zeros(self.n - aggregates_ss.shape[0], x_ss.dtype)]
-        )
         # The bases are arguments, not constants: compiled functions that close
         # over them would embed a copy, which does not fit in memory on fine
         # grids. A module-level function also lets compiled functions be reused.
@@ -256,7 +254,7 @@ class ReducedBasis:
             jax.tree_util.Partial(
                 _reduced_residuals, as_partial(residuals), bases, x_ss
             ),
-            xi_ss,
+            np.zeros(self.n),
         )
 
     def expand(self, path: Array) -> dict[str, Array]:
@@ -461,11 +459,11 @@ def _reduced_residuals(
         i: (vb.shape[1], db.shape[1]) for i, (vb, _, db, _) in enumerate(bases)
     }
     n_aggregates = x_ss.shape[0] - sum(v + d for v, d in sizes.values())
-    _, blocks_ss = _split(x_ss, n_aggregates, sizes)
+    aggregates_ss, blocks_ss = _split(x_ss, n_aggregates, sizes)
 
     def full(xi: Array) -> Array:
         aggregates, parts = _split(xi, n_aggregates, coefficients)
-        out = [aggregates]
+        out = [aggregates_ss + aggregates]
         for i, (backward, distribution) in parts.items():
             backward_basis, _, distribution_basis, _ = bases[i]
             backward_ss, distribution_ss = blocks_ss[i]
