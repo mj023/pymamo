@@ -124,6 +124,9 @@ class Layout:
     aggregates: tuple[str, ...]
     blocks: dict[str, BlockLayout]
 
+    def __hash__(self) -> int:  # a static argument of compiled functions
+        return hash((self.aggregates, tuple(self.blocks.items())))
+
     @property
     def n(self) -> int:
         return len(self.aggregates) + sum(2 * b.size - 1 for b in self.blocks.values())
@@ -233,60 +236,28 @@ class ReducedBasis:
 
         """
         x_ss = jnp.asarray(steady_state)
-        bases = {
-            block: (
+        bases = tuple(  # in the layout's order; jit would sort a dict's keys
+            (
                 r.backward.basis,
                 r.backward.test,
                 r.distribution.basis,
                 r.distribution.test,
             )
-            for block, r in self.blocks.items()
-        }
-
-        def full(bases: dict, x_ss: Array, xi: Array) -> Array:
-            _, blocks_ss = self.layout.split(x_ss)
-            aggregates, coefficients = self._split(xi)
-            parts = [aggregates]
-            for block, (backward, distribution) in coefficients.items():
-                backward_basis, _, distribution_basis, _ = bases[block]
-                backward_ss, distribution_ss = blocks_ss[block]
-                parts += [
-                    backward_ss + backward_basis @ backward,
-                    distribution_ss + distribution_basis @ distribution,
-                ]
-            return jnp.concatenate(parts)
-
-        def reduced(
-            bases: dict,
-            x_ss: Array,
-            xi_lag: Array,
-            xi: Array,
-            xi_lead: Array,
-            eps: Array,
-        ) -> Array:
-            rows = residuals(
-                full(bases, x_ss, xi_lag),
-                full(bases, x_ss, xi),
-                full(bases, x_ss, xi_lead),
-                eps,
-            )
-            aggregate_rows, block_rows = self.layout.split(rows)
-            parts = [aggregate_rows]
-            for block, (backward, distribution) in block_rows.items():
-                _, backward_test, _, distribution_test = bases[block]
-                parts += [
-                    backward_test.T @ backward,
-                    distribution_test.T @ distribution,
-                ]
-            return jnp.concatenate(parts)
-
+            for r in self.blocks.values()
+        )
         aggregates_ss = self.layout.split(x_ss)[0]
         xi_ss = jnp.concatenate(
             [aggregates_ss, jnp.zeros(self.n - aggregates_ss.shape[0], x_ss.dtype)]
         )
         # The bases are arguments, not constants: compiled functions that close
-        # over them would embed a copy, which does not fit in memory on fine grids.
-        return jax.tree_util.Partial(reduced, bases, x_ss), xi_ss
+        # over them would embed a copy, which does not fit in memory on fine
+        # grids. A module-level function also lets compiled functions be reused.
+        return (
+            jax.tree_util.Partial(
+                _reduced_residuals, as_partial(residuals), bases, x_ss
+            ),
+            xi_ss,
+        )
 
     def expand(self, path: Array) -> dict[str, Array]:
         """Map reduced deviations from the steady state (e.g. an impulse
@@ -401,16 +372,9 @@ def check_block_structure(
             + [jnp.concatenate(direction[b]) for b in layout.blocks]
         )
 
-    @jax.jit
-    def derivatives(directions: dict) -> dict:
-        primals = (x_ss, x_ss, x_ss, eps)
-        out = {}
-        for key, direction in directions.items():
-            for position in range(3):
-                tangents = [jnp.zeros_like(p) for p in primals]
-                tangents[position] = direction
-                out[(*key, position)] = jax.jvp(residuals, primals, tuple(tangents))[1]
-        return out
+    derivatives = _directional_derivatives(
+        as_partial(residuals), (x_ss, x_ss, x_ss, eps), directions
+    )
 
     names = {
         (b, p): f"{b}.{lay.backward_name}" if p == "backward" else f"{b}.distribution"
@@ -418,7 +382,7 @@ def check_block_structure(
         for p in ("backward", "distribution")
     }
     when = {0: "lagged", 1: "current", 2: "next-period"}
-    for (block, part, position), rows in derivatives(directions).items():
+    for (block, part, position), rows in derivatives.items():
         aggregate_rows, block_rows = layout.split(rows)
         segments = {"aggregates": aggregate_rows} | {
             (b, p): values
@@ -446,6 +410,21 @@ def check_block_structure(
                 )
 
 
+@jax.jit
+def _directional_derivatives(
+    residuals: Residuals, primals: tuple, directions: dict
+) -> dict:
+    """The derivative of the residuals in each direction, applied to the lagged,
+    current and next-period variables in turn."""
+    out = {}
+    for key, direction in directions.items():
+        for position in range(3):
+            tangents = [jnp.zeros_like(p) for p in primals]
+            tangents[position] = direction
+            out[(*key, position)] = jax.jvp(residuals, primals, tuple(tangents))[1]
+    return out
+
+
 def _allowed_dependence(block: str, part: str, position: int) -> set:
     """Row segments that may depend on (block, part) at position 0 (lagged),
     1 (current) or 2 (next-period); `check_block_structure` lists the rules."""
@@ -456,6 +435,53 @@ def _allowed_dependence(block: str, part: str, position: int) -> set:
     if position == 2 and part == "backward":  # noqa: PLR2004
         return {"aggregates", (block, "backward"), (block, "distribution")}
     return set()
+
+
+def as_partial(residuals: Residuals) -> jax.tree_util.Partial:
+    """Residuals as a pytree, to pass as an argument of compiled functions;
+    `Model.residual_function` already returns one."""
+    if isinstance(residuals, jax.tree_util.Partial):
+        return residuals
+    return jax.tree_util.Partial(residuals)
+
+
+def _reduced_residuals(
+    residuals: Residuals,
+    bases: tuple[tuple[Array, Array, Array, Array], ...],
+    x_ss: Array,
+    xi_lag: Array,
+    xi: Array,
+    xi_lead: Array,
+    eps: Array,
+) -> Array:
+    """`ReducedBasis.residual_function`; `bases` holds per block the basis and
+    test of its backward variable and of its distribution, in layout order."""
+    sizes = {i: (vb.shape[0], db.shape[0]) for i, (vb, _, db, _) in enumerate(bases)}
+    coefficients = {
+        i: (vb.shape[1], db.shape[1]) for i, (vb, _, db, _) in enumerate(bases)
+    }
+    n_aggregates = x_ss.shape[0] - sum(v + d for v, d in sizes.values())
+    _, blocks_ss = _split(x_ss, n_aggregates, sizes)
+
+    def full(xi: Array) -> Array:
+        aggregates, parts = _split(xi, n_aggregates, coefficients)
+        out = [aggregates]
+        for i, (backward, distribution) in parts.items():
+            backward_basis, _, distribution_basis, _ = bases[i]
+            backward_ss, distribution_ss = blocks_ss[i]
+            out += [
+                backward_ss + backward_basis @ backward,
+                distribution_ss + distribution_basis @ distribution,
+            ]
+        return jnp.concatenate(out)
+
+    rows = residuals(full(xi_lag), full(xi), full(xi_lead), eps)
+    aggregate_rows, block_rows = _split(rows, n_aggregates, sizes)
+    out = [aggregate_rows]
+    for i, (backward, distribution) in block_rows.items():
+        _, backward_test, _, distribution_test = bases[i]
+        out += [backward_test.T @ backward, distribution_test.T @ distribution]
+    return jnp.concatenate(out)
 
 
 def _split(

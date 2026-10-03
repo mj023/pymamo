@@ -133,6 +133,7 @@ class Model:
         object.__setattr__(
             self, "_steady_state_solver", jax.jit(self._solve_steady_state)
         )
+        object.__setattr__(self, "_residuals", self._make_residuals())
 
     # ----------------------------------------------------------------------------
     # Public API
@@ -248,74 +249,14 @@ class Model:
         period-t value; endogenous states and distributions hold their value at
         the beginning of t+1, which is determined at t.
 
+        The result is a `jax.tree_util.Partial` that binds the parameters and
+        grids as arrays: functions compiled with it as an argument are compiled
+        once per model and reused for other parameters.
+
         """
         model_params, block_params = self._structure.params.resolve(params)
-        structure = self._structure
         grids = {b: a.grid for b, a in steady_state.agents.items()}
-        unpack = self._unpacker(grids)
-        graph = period_graph(self, structure, _period_node)
-
-        def F(x_lag: Array, x: Array, x_lead: Array, eps: Array) -> Array:
-            shocks = dict(zip(structure.exogenous_states, eps, strict=True))
-            stored_lag, _, D_now = unpack(x_lag)  # D_now: distributions at start of t
-            stored, V, D_next = unpack(x)
-            stored_lead, V_lead, _ = unpack(x_lead)
-
-            given = (
-                {z: stored[z] for z in structure.exogenous_states}
-                | {k: stored_lag[k] for k in structure.endogenous_states}
-                | {u: stored[u] for u in structure.unknowns}
-            )
-            agent_inputs = {
-                b: {
-                    "V_next": V_lead[b],
-                    "D": D_now[b],
-                    "params": block_params[b],
-                    "grid": grids[b],
-                }
-                for b in self.agents
-            }
-            ns, outcomes = self._evaluate_period(
-                graph, given, model_params, agent_inputs
-            )
-            leads = {f"next_{k}": stored[k] for k in structure.endogenous_states} | {
-                f"next_{n}": stored_lead[n]
-                for n in (
-                    *structure.exogenous_states,
-                    *structure.unknowns,
-                    *structure.leads,
-                )
-            }
-
-            laws = []
-            for name, law in self.laws_of_motion.items():
-                if name in structure.exogenous_states:
-                    rho_sigma_mu = law.resolve(model_params.get(name, {}))
-                    next_value = law.law_of_motion(
-                        stored_lag[name], shocks[name], **rho_sigma_mu
-                    )
-                else:
-                    next_value = _call(law, ns | model_params)
-                laws.append(stored[name] - next_value)
-            conditions = [
-                _call(fn, ns | leads | model_params)
-                for fn in self.equilibrium_conditions.values()
-            ]
-            lead_definitions = [stored[n] - ns[n] for n in structure.leads]
-            agent_rows = []
-            for block, kernel in structure.kernels.items():
-                period = outcomes[block].period
-                agent_rows.append((V[block] - period.backward).ravel())
-                forward = kernel.forward(grids[block], period, D_now[block])
-                agent_rows.append((D_next[block] - forward).ravel()[:-1])
-            return jnp.concatenate(
-                [
-                    jnp.asarray(laws + conditions + lead_definitions).reshape(-1),
-                    *agent_rows,
-                ]
-            )
-
-        return F
+        return jax.tree_util.Partial(self._residuals, model_params, block_params, grids)
 
     def reduce(
         self, params: Params, steady_state: SteadyState, method: ReductionMethod
@@ -418,6 +359,84 @@ class Model:
             },
         )
 
+    def _make_residuals(self) -> Callable[..., Array]:
+        """The residuals as a function of the parameters, grids and variables;
+        `residual_function` binds the first three. Created once per model, so
+        that compiled functions taking it as an argument are reused."""
+        structure = self._structure
+        graph = period_graph(self, structure, _period_node)
+
+        def residuals(
+            model_params: Mapping,
+            block_params: Mapping,
+            grids: Mapping,
+            x_lag: Array,
+            x: Array,
+            x_lead: Array,
+            eps: Array,
+        ) -> Array:
+            unpack = self._unpacker(grids)
+            shocks = dict(zip(structure.exogenous_states, eps, strict=True))
+            stored_lag, _, D_now = unpack(x_lag)  # D_now: distributions at start of t
+            stored, V, D_next = unpack(x)
+            stored_lead, V_lead, _ = unpack(x_lead)
+
+            given = (
+                {z: stored[z] for z in structure.exogenous_states}
+                | {k: stored_lag[k] for k in structure.endogenous_states}
+                | {u: stored[u] for u in structure.unknowns}
+            )
+            agent_inputs = {
+                b: {
+                    "V_next": V_lead[b],
+                    "D": D_now[b],
+                    "params": block_params[b],
+                    "grid": grids[b],
+                }
+                for b in self.agents
+            }
+            ns, outcomes = self._evaluate_period(
+                graph, given, model_params, agent_inputs
+            )
+            leads = {f"next_{k}": stored[k] for k in structure.endogenous_states} | {
+                f"next_{n}": stored_lead[n]
+                for n in (
+                    *structure.exogenous_states,
+                    *structure.unknowns,
+                    *structure.leads,
+                )
+            }
+
+            laws = []
+            for name, law in self.laws_of_motion.items():
+                if name in structure.exogenous_states:
+                    rho_sigma_mu = law.resolve(model_params.get(name, {}))
+                    next_value = law.law_of_motion(
+                        stored_lag[name], shocks[name], **rho_sigma_mu
+                    )
+                else:
+                    next_value = _call(law, ns | model_params)
+                laws.append(stored[name] - next_value)
+            conditions = [
+                _call(fn, ns | leads | model_params)
+                for fn in self.equilibrium_conditions.values()
+            ]
+            lead_definitions = [stored[n] - ns[n] for n in structure.leads]
+            agent_rows = []
+            for block, kernel in structure.kernels.items():
+                period = outcomes[block].period
+                agent_rows.append((V[block] - period.backward).ravel())
+                forward = kernel.forward(grids[block], period, D_now[block])
+                agent_rows.append((D_next[block] - forward).ravel()[:-1])
+            return jnp.concatenate(
+                [
+                    jnp.asarray(laws + conditions + lead_definitions).reshape(-1),
+                    *agent_rows,
+                ]
+            )
+
+        return residuals
+
     def _build_grids(self, block_params: Mapping[str, Mapping]) -> dict[str, AgentGrid]:
         return {
             b: kernel.build_grid(block_params[b])
@@ -434,7 +453,8 @@ class Model:
             stored = dict(zip(stored_names, x[:n_s], strict=True))
             V, D = {}, {}
             offset = n_s
-            for block, grid in grids.items():
+            for block in self.agents:  # dicts passed through jit come back sorted
+                grid = grids[block]
                 n_a, n_z = grid.shape
                 N = n_a * n_z
                 V[block] = x[offset : offset + N].reshape(n_a, n_z)

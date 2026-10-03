@@ -135,7 +135,7 @@ per-file-ignores."tests/*" = [
   "PLR2004", # Magic values in comparison
   "S101",    # Use of assert
 ]
-isort.known-first-party = [ "models", "pymamo", "tests" ]
+isort.known-first-party = [ "linearization", "models", "pymamo", "tests" ]
 pydocstyle.convention = "google"
 
 [tool.pytest]

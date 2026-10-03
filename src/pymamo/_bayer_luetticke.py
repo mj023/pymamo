@@ -9,6 +9,8 @@ inequality in US business cycles", American Economic Review 114 (2024).
 """
 
 import dataclasses
+import functools
+from collections.abc import Callable
 from typing import Literal
 
 import jax
@@ -17,7 +19,13 @@ import numpy as np
 from jax import Array
 from jax.scipy.fft import dctn, idct
 
-from pymamo.reduction import BlockReduction, Projection, ReductionProblem
+from pymamo.reduction import (
+    BlockReduction,
+    Layout,
+    Projection,
+    ReductionProblem,
+    as_partial,
+)
 
 _EMPTY = 1e-100
 """Mass below which a pair of asset cells counts as empty."""
@@ -180,44 +188,50 @@ def _permanent_responses(problem: ReductionProblem, *, max_iter: int) -> dict:
     from iterating its linearized backward step."""
     layout = problem.layout
     x = problem.steady_state
-    eps = jnp.zeros(problem.n_shocks, x.dtype)
-    n_aggregates = len(layout.aggregates)
-
-    @jax.jit
-    def responses() -> dict:
-        _, jvp = jax.linearize(problem.residuals, x, x, x, eps)
-        zero_shocks = jnp.zeros_like(eps)
-
-        def backward_rows(lag: Array, current: Array, lead: Array) -> dict:
-            rows = jvp(lag, current, lead, zero_shocks)
-            return {b: parts[0] for b, parts in layout.split(rows)[1].items()}
-
-        def direct(unit: Array) -> dict:
-            change = layout.join(aggregates=unit)
-            return {b: -r for b, r in backward_rows(change, change, change).items()}
-
-        def step(backward: dict) -> dict:
-            lead = layout.join(blocks={b: (v, None) for b, v in backward.items()})
-            zero = jnp.zeros_like(lead)
-            return {b: -r for b, r in backward_rows(zero, zero, lead).items()}
-
-        impulse = jax.vmap(direct)(jnp.eye(n_aggregates))
-
-        def body(state: tuple) -> tuple:
-            backward, _, i = state
-            new = jax.vmap(step)(backward)
-            new = {b: new[b] + impulse[b] for b in new}
-            change = sum(jnp.abs(new[b] - backward[b]).max(axis=1) for b in new)
-            scale = sum(jnp.abs(new[b]).max(axis=1) for b in new)
-            return new, (change > 1e-10 * scale).any(), i + 1
-
-        state = (impulse, jnp.array(True), 0)  # noqa: FBT003
-        backward, _, _ = jax.lax.while_loop(
-            lambda s: s[1] & (s[2] < max_iter), body, state
-        )
-        return backward
-
+    responses = _responses(
+        as_partial(problem.residuals),
+        x,
+        jnp.zeros(problem.n_shocks, x.dtype),
+        layout=layout,
+        max_iter=max_iter,
+    )
     return {
-        b: r.reshape(n_aggregates, *layout.blocks[b].shape)
-        for b, r in responses().items()
+        b: r.reshape(len(layout.aggregates), *layout.blocks[b].shape)
+        for b, r in responses.items()
     }
+
+
+@functools.partial(jax.jit, static_argnames=("layout", "max_iter"))
+def _responses(
+    residuals: Callable, x: Array, eps: Array, *, layout: Layout, max_iter: int
+) -> dict:
+    n_aggregates = len(layout.aggregates)
+    _, jvp = jax.linearize(residuals, x, x, x, eps)
+    zero_shocks = jnp.zeros_like(eps)
+
+    def backward_rows(lag: Array, current: Array, lead: Array) -> dict:
+        rows = jvp(lag, current, lead, zero_shocks)
+        return {b: parts[0] for b, parts in layout.split(rows)[1].items()}
+
+    def direct(unit: Array) -> dict:
+        change = layout.join(aggregates=unit)
+        return {b: -r for b, r in backward_rows(change, change, change).items()}
+
+    def step(backward: dict) -> dict:
+        lead = layout.join(blocks={b: (v, None) for b, v in backward.items()})
+        zero = jnp.zeros_like(lead)
+        return {b: -r for b, r in backward_rows(zero, zero, lead).items()}
+
+    impulse = jax.vmap(direct)(jnp.eye(n_aggregates))
+
+    def body(state: tuple) -> tuple:
+        backward, _, i = state
+        new = jax.vmap(step)(backward)
+        new = {b: new[b] + impulse[b] for b in new}
+        change = sum(jnp.abs(new[b] - backward[b]).max(axis=1) for b in new)
+        scale = sum(jnp.abs(new[b]).max(axis=1) for b in new)
+        return new, (change > 1e-10 * scale).any(), i + 1
+
+    state = (impulse, jnp.array(True), 0)  # noqa: FBT003
+    backward, _, _ = jax.lax.while_loop(lambda s: s[1] & (s[2] < max_iter), body, state)
+    return backward

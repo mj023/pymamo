@@ -20,8 +20,10 @@ import numpy as np
 
 import pymamo as pm
 
-SIZES = {"small": (500, 7), "hd": (5000, 50)}
-"""(asset points, income states): SSJ's standard and high-dimensional versions."""
+SIZES = {"100x7": (100, 7), "200x7": (200, 7), "small": (500, 7), "hd": (5000, 50)}
+"""(asset points, income states): SSJ's standard (`small`) and high-dimensional
+(`hd`) versions, and coarser grids on which the full linear system still fits on
+the GPU, for checking reductions."""
 
 SSJ_BETA = 0.981952788061795
 SSJ_Z = 0.8816460975214567
