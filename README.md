@@ -43,7 +43,7 @@ each block's variables by a few coefficients before linearization, so the full
 Jacobians are never formed:
 
 ```python
-basis = model.reduce(params, steady_state, method)
+basis = model.reduce(params, steady_state, pymamo.BayerLuetticke())
 system = model.linearize(params, steady_state, basis=basis)
 paths = basis.expand(pymamo.solve(system).impulse_response("Z", 40))  # on the grid
 ```

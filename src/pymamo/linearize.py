@@ -39,10 +39,14 @@ def linearize(
     """
     x_ss = jnp.asarray(steady_state)
     eps_ss = jnp.zeros(len(shock_names), dtype=x_ss.dtype)
+    # As an argument of the compiled functions, the arrays a `Partial` binds are
+    # inputs rather than constants embedded in the program.
+    if not isinstance(residuals, jax.tree_util.Partial):
+        residuals = jax.tree_util.Partial(residuals)
 
     if steady_state_tol is not None:
         max_residual = float(
-            jnp.abs(jax.jit(residuals)(x_ss, x_ss, x_ss, eps_ss)).max()
+            jnp.abs(_evaluate(residuals, x_ss, x_ss, x_ss, eps_ss)).max()
         )
         if not max_residual <= steady_state_tol:
             raise ValueError(
@@ -51,8 +55,9 @@ def linearize(
                 f"{steady_state_tol:.1e}."
             )
 
-    jacobians = jax.jit(functools.partial(_jacobians, residuals, chunk_size=chunk_size))
-    C, B, A, D = jacobians((x_ss, x_ss, x_ss, eps_ss))
+    C, B, A, D = _jacobians(
+        residuals, (x_ss, x_ss, x_ss, eps_ss), chunk_size=chunk_size
+    )
     return LinearSystem(
         A=A,
         B=B,
@@ -63,6 +68,12 @@ def linearize(
     )
 
 
+@jax.jit
+def _evaluate(residuals: Residuals, *args: Array) -> Array:
+    return residuals(*args)
+
+
+@functools.partial(jax.jit, static_argnames="chunk_size")
 def _jacobians(
     residuals: Residuals, primals: tuple[Array, ...], *, chunk_size: int
 ) -> list[Array]:

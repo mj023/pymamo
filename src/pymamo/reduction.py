@@ -75,7 +75,7 @@ class Projection:
         object.__setattr__(self, "test", test)
 
     @classmethod
-    def galerkin(cls, basis: Array) -> "Projection":
+    def galerkin(cls, basis: Array) -> Projection:
         """Project the rows on the span of the basis itself, after
         orthonormalizing it."""
         orthonormal, _ = jnp.linalg.qr(jnp.asarray(basis))
@@ -142,6 +142,22 @@ class Layout:
             {b: (lay.size, lay.size - 1) for b, lay in self.blocks.items()},
         )
 
+    def join(
+        self,
+        aggregates: Array | None = None,
+        blocks: Mapping[str, tuple[Array | None, Array | None]] | None = None,
+    ) -> Array:
+        """The inverse of `split` for a single vector; parts left out are zero."""
+        blocks = blocks or {}
+        parts = [jnp.zeros(len(self.aggregates)) if aggregates is None else aggregates]
+        for block, layout in self.blocks.items():
+            backward, distribution = blocks.get(block, (None, None))
+            parts += [
+                jnp.zeros(layout.size) if backward is None else backward,
+                jnp.zeros(layout.size - 1) if distribution is None else distribution,
+            ]
+        return jnp.concatenate(parts)
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ReducedBasis:
@@ -176,9 +192,7 @@ class ReducedBasis:
                         f"The {part} basis of {block!r} has {n} rows; the block "
                         f"has {size} values."
                     )
-        object.__setattr__(
-            self, "blocks", {b: blocks[b] for b in self.layout.blocks}
-        )
+        object.__setattr__(self, "blocks", {b: blocks[b] for b in self.layout.blocks})
 
     @property
     def n(self) -> int:
@@ -214,36 +228,60 @@ class ReducedBasis:
 
         """
         x_ss = jnp.asarray(steady_state)
-        aggregates_ss, blocks_ss = self.layout.split(x_ss)
+        bases = {
+            block: (
+                r.backward.basis,
+                r.backward.test,
+                r.distribution.basis,
+                r.distribution.test,
+            )
+            for block, r in self.blocks.items()
+        }
 
-        def full(xi: Array) -> Array:
+        def full(bases: dict, x_ss: Array, xi: Array) -> Array:
+            _, blocks_ss = self.layout.split(x_ss)
             aggregates, coefficients = self._split(xi)
             parts = [aggregates]
             for block, (backward, distribution) in coefficients.items():
-                reduction = self.blocks[block]
+                backward_basis, _, distribution_basis, _ = bases[block]
                 backward_ss, distribution_ss = blocks_ss[block]
                 parts += [
-                    backward_ss + reduction.backward.basis @ backward,
-                    distribution_ss + reduction.distribution.basis @ distribution,
+                    backward_ss + backward_basis @ backward,
+                    distribution_ss + distribution_basis @ distribution,
                 ]
             return jnp.concatenate(parts)
 
-        def reduced(xi_lag: Array, xi: Array, xi_lead: Array, eps: Array) -> Array:
-            rows = residuals(full(xi_lag), full(xi), full(xi_lead), eps)
+        def reduced(
+            bases: dict,
+            x_ss: Array,
+            xi_lag: Array,
+            xi: Array,
+            xi_lead: Array,
+            eps: Array,
+        ) -> Array:
+            rows = residuals(
+                full(bases, x_ss, xi_lag),
+                full(bases, x_ss, xi),
+                full(bases, x_ss, xi_lead),
+                eps,
+            )
             aggregate_rows, block_rows = self.layout.split(rows)
             parts = [aggregate_rows]
             for block, (backward, distribution) in block_rows.items():
-                reduction = self.blocks[block]
+                _, backward_test, _, distribution_test = bases[block]
                 parts += [
-                    reduction.backward.test.T @ backward,
-                    reduction.distribution.test.T @ distribution,
+                    backward_test.T @ backward,
+                    distribution_test.T @ distribution,
                 ]
             return jnp.concatenate(parts)
 
+        aggregates_ss = self.layout.split(x_ss)[0]
         xi_ss = jnp.concatenate(
             [aggregates_ss, jnp.zeros(self.n - aggregates_ss.shape[0], x_ss.dtype)]
         )
-        return reduced, xi_ss
+        # The bases are arguments, not constants: compiled functions that close
+        # over them would embed a copy, which does not fit in memory on fine grids.
+        return jax.tree_util.Partial(reduced, bases, x_ss), xi_ss
 
     def expand(self, path: Array) -> dict[str, Array]:
         """Map reduced deviations from the steady state (e.g. an impulse
@@ -297,7 +335,7 @@ class ReductionProblem:
 
     layout: Layout
 
-    agents: Mapping[str, "AgentSteadyState"]
+    agents: Mapping[str, AgentSteadyState]
     """Each block's steady state: backward variable, distribution, grid."""
 
 
@@ -428,5 +466,7 @@ def _split(
         parts[block] = (x[..., offset:middle], x[..., middle:end])
         offset = end
     if offset != x.shape[-1]:
-        raise ValueError(f"Expected {offset} entries on the last axis, got {x.shape[-1]}.")
+        raise ValueError(
+            f"Expected {offset} entries on the last axis, got {x.shape[-1]}."
+        )
     return x[..., :n_aggregates], parts

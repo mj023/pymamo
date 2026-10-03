@@ -344,6 +344,7 @@ class Model:
         steady_state: SteadyState,
         *,
         basis: ReducedBasis | None = None,
+        chunk_size: int = 256,
     ) -> LinearSystem:
         """First-order approximation around the steady state.
 
@@ -360,6 +361,8 @@ class Model:
                 `<block>.<backward>_mode[k]` and
                 `<block>.next_distribution_mode[k]`; `basis.expand` maps
                 results back to the grid.
+            chunk_size: Number of Jacobian columns computed at once (see
+                `pymamo.linearize`); lower it if fine grids run out of memory.
 
         """
         residuals = self.residual_function(params, steady_state)
@@ -370,6 +373,7 @@ class Model:
                 steady_state.x,
                 var_names=layout.var_names,
                 shock_names=self.shocks,
+                chunk_size=chunk_size,
             )
         if basis.layout != layout:
             raise ValueError(
@@ -384,6 +388,7 @@ class Model:
             reduced_steady_state,
             var_names=basis.var_names,
             shock_names=self.shocks,
+            chunk_size=chunk_size,
         )
 
     # ----------------------------------------------------------------------------

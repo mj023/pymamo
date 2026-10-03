@@ -6,6 +6,7 @@ import pytest
 from krusell_smith_model import build_egm_model, ssj_params
 
 import pymamo as pm
+from pymamo._bayer_luetticke import _fixed_copula
 from pymamo.reduction import BlockStructureError, check_block_structure
 
 N_ASSETS, N_INCOME = 50, 3
@@ -108,3 +109,47 @@ def test_projection_needs_unit_slope():
     basis = jnp.eye(3)[:, :2]
     with pytest.raises(ValueError, match="identity"):
         pm.Projection(basis=basis, test=2 * basis)
+
+
+# ======================================================================================
+# Bayer-Luetticke
+# ======================================================================================
+
+
+@pytest.mark.parametrize("marginal_points", [None, 10])
+def test_fixed_copula_keeps_mass_and_income_marginal(coarse, marginal_points):
+    _, _, steady_state, _ = coarse
+    projection = _fixed_copula(
+        steady_state.agents["households"].distribution, marginal_points
+    )
+    cells = np.asarray(projection.basis)
+    cells = np.vstack([cells, -cells.sum(axis=0, keepdims=True)])  # last cell
+    columns = cells.reshape(N_ASSETS, N_INCOME, -1)
+    np.testing.assert_allclose(columns.sum(axis=0), 0.0, atol=1e-14)
+    assert projection.n_coefficients == (marginal_points or N_ASSETS - 1)
+
+
+def test_bayer_luetticke_keeps_every_coefficient_without_tolerance(coarse):
+    economy, calibration, steady_state, _ = coarse
+    basis = economy.reduce(
+        calibration,
+        steady_state,
+        pm.BayerLuetticke(backward_tol=0.0, response_tol=None),
+    )
+    assert basis.blocks["households"].backward.n_coefficients == N_ASSETS * N_INCOME
+
+
+def test_bayer_luetticke_impulse_response_is_close_to_full(coarse):
+    """The fixed copula is an approximation: about 7% of the distribution's
+    response lies outside its span, which moves the response of capital by
+    about 1% of its peak."""
+    economy, calibration, steady_state, full = coarse
+    basis = economy.reduce(calibration, steady_state, pm.BayerLuetticke())
+    reduced = economy.linearize(calibration, steady_state, basis=basis)
+    assert reduced.n < 0.6 * full.n
+    periods = 200
+    K = basis.expand(pm.solve(reduced).impulse_response("Z", periods))["next_K"]
+    expected = np.asarray(pm.solve(full).impulse_response("Z", periods))[
+        :, full.var_names.index("next_K")
+    ]
+    assert np.abs(K - expected).max() < 0.02 * np.abs(expected).max()
