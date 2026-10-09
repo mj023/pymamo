@@ -4,10 +4,9 @@ import numpy as np
 import pytest
 from krusell_smith_model import build_egm_model, ssj_params
 
-from pymamo._sequence_space import jacobian
+import pymamo as pm
 
 N_ASSETS, N_INCOME = 50, 3
-PERIODS = 80  # more than one chunk of horizons in the sweep
 
 
 @pytest.fixture(scope="module")
@@ -15,7 +14,8 @@ def coarse():
     economy = build_egm_model(n_assets=N_ASSETS, n_income=N_INCOME)
     calibration = ssj_params(n_income=N_INCOME)
     steady_state = economy.steady_state(calibration, initial_guess={"K": 3.0})
-    return economy, calibration, steady_state
+    system = economy.linearize(calibration, steady_state)
+    return economy, calibration, steady_state, system
 
 
 def simulated_jacobian(system, n_aggregates, periods):
@@ -49,19 +49,34 @@ def simulated_jacobian(system, n_aggregates, periods):
 
 
 def test_jacobian_matches_simulation(coarse):
-    economy, calibration, steady_state = coarse
-    system = economy.linearize(calibration, steady_state)
-    layout = economy._layout(steady_state)  # noqa: SLF001
-    n_aggregates = len(layout.aggregates)
+    economy, calibration, steady_state, full = coarse
+    periods = 80  # more than one chunk of horizons in the sweep
+    system = economy.sequence_space(calibration, steady_state, periods=periods)
+    expected = simulated_jacobian(full, system.n, periods)
 
-    h = jacobian(
-        economy.residual_function(calibration, steady_state),
-        steady_state.x,
-        len(economy.shocks),
-        layout,
-        PERIODS,
+    assert system.var_names == full.var_names[: system.n]
+    assert system.jacobian.shape == expected.shape
+    np.testing.assert_allclose(
+        system.jacobian, expected, rtol=0, atol=1e-11 * np.abs(expected).max()
     )
-    expected = simulated_jacobian(system, n_aggregates, PERIODS)
 
-    assert h.shape == expected.shape
-    np.testing.assert_allclose(h, expected, atol=1e-11 * np.abs(expected).max())
+
+def test_impulse_responses_match_state_space(coarse):
+    economy, calibration, steady_state, full = coarse
+    responses = {
+        periods: pm.solve_sequence_space(
+            economy.sequence_space(calibration, steady_state, periods=periods)
+        ).impulse_response("Z", 100)
+        for periods in (200, 300)
+    }
+    n = responses[300].shape[1]
+    expected = np.asarray(pm.solve(full).impulse_response("Z", 100))[:, :n]
+    scale = np.abs(expected).max()
+
+    # Returning to the steady state at T barely matters 100 periods earlier.
+    np.testing.assert_allclose(
+        responses[200], responses[300], rtol=0, atol=1e-10 * scale
+    )
+    # The state-space solution is accurate to about 2e-10 here: its residual
+    # is 1e-14, but the slow dynamics of the distribution amplify it.
+    np.testing.assert_allclose(responses[300], expected, rtol=0, atol=1e-9 * scale)

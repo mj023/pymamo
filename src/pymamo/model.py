@@ -54,6 +54,7 @@ from pymamo.reduction import (
     ReductionProblem,
     check_block_structure,
 )
+from pymamo.sequence_space import SequenceSpaceSystem, sequence_space_system
 
 
 class SteadyStateError(PymamoError):
@@ -330,6 +331,33 @@ class Model:
             var_names=basis.var_names,
             shock_names=self.shocks,
             chunk_size=chunk_size,
+        )
+
+    def sequence_space(
+        self, params: Params, steady_state: SteadyState, *, periods: int = 300
+    ) -> SequenceSpaceSystem:
+        """First-order approximation in the sequence space, for
+        `pymamo.solve_sequence_space`.
+
+        The agent blocks are eliminated by their responses to the paths of the
+        aggregate variables over `periods` periods (see
+        `pymamo.sequence_space`), which leaves the aggregate rows, stacked over
+        the periods. The full `LinearSystem` is never formed. Variables are the
+        aggregate variables of `linearize`.
+
+        Checks first that the residuals have the block structure this relies
+        on (`pymamo.reduction.check_block_structure`).
+
+        """
+        residuals = self.residual_function(params, steady_state)
+        layout = self._layout(steady_state)
+        check_block_structure(residuals, steady_state.x, len(self.shocks), layout)
+        return sequence_space_system(
+            residuals,
+            steady_state.x,
+            layout=layout,
+            shock_names=self.shocks,
+            periods=periods,
         )
 
     # ----------------------------------------------------------------------------

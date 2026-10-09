@@ -32,6 +32,11 @@ from pymamo.reduction import (  # noqa: E402
     ReducedBasis,
     ReductionProblem,
 )
+from pymamo.sequence_space import (  # noqa: E402
+    SequenceSpaceSolution,
+    SequenceSpaceSystem,
+    solve_sequence_space,
+)
 from pymamo.solution import (  # noqa: E402
     SolutionStatus,
     SolverMethod,
@@ -66,6 +71,8 @@ __all__ = [
     "ReducedBasis",
     "ReductionProblem",
     "RouwenhorstAR1Process",
+    "SequenceSpaceSolution",
+    "SequenceSpaceSystem",
     "SolutionStatus",
     "SolverError",
     "SolverMethod",
@@ -78,4 +85,5 @@ __all__ = [
     "solve_cyclic_reduction",
     "solve_newton",
     "solve_qz",
+    "solve_sequence_space",
 ]
