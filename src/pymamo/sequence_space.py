@@ -45,6 +45,7 @@ import numpy as np
 from jax import Array
 
 from pymamo._bpod import _distribution_maps, _n_horizons, _observed_rows, _sweep
+from pymamo.exceptions import SolverError
 from pymamo.reduction import BlockStructureError, Layout, Residuals, as_partial
 
 
@@ -90,7 +91,17 @@ class SequenceSpaceSolution:
     """Responses of the aggregate variables to the innovations."""
 
     responses: Array
-    """Shape (T, n, n_eps): dY_t after a unit innovation at period 0."""
+    """Shape (T, n, T, n_eps): entry [t, k, s, e] is the response of
+    aggregate variable k at period t to a unit innovation e at period s,
+    announced at period 0 (news if s > 0). With s = 0 these are the impulse
+    responses; under certainty equivalence, the response to an innovation at
+    s that arrives unannounced is the one at s = 0, shifted by s periods."""
+
+    winding_number: Array
+    """Of the determinant of the stacked system's Toeplitz symbol around the
+    unit circle (Auclert, Rognlie and Straub 2023): 0 if the model is
+    determinate, positive if it is indeterminate, negative if it has no
+    bounded solution."""
 
     var_names: tuple[str, ...] = dataclasses.field(metadata={"static": True})
     shock_names: tuple[str, ...] = dataclasses.field(metadata={"static": True})
@@ -99,36 +110,115 @@ class SequenceSpaceSolution:
     def periods(self) -> int:
         return self.responses.shape[0]
 
+    @property
+    def determinate(self) -> Array:
+        return self.winding_number == 0
+
     def impulse_response(
-        self, shock: str, periods: int | None = None, size: float = 1.0
+        self, shock: str, periods: int | None = None, size: float = 1.0, *, at: int = 0
     ) -> Array:
         """Deviations from the steady state after a one-time innovation at
-        period 0, shape (periods, n), as `StateSpaceSolution.impulse_response`.
-        At most the system's T periods; responses near T are distorted by the
-        return to the steady state imposed at T."""
+        period `at`, announced at period 0, shape (periods, n); with at = 0 as
+        `StateSpaceSolution.impulse_response`. At most the system's T periods;
+        responses near T are distorted by the return to the steady state
+        imposed at T."""
+        periods = self._periods(periods)
+        if not 0 <= at < self.periods:
+            raise ValueError(f"at must be a period from 0 to {self.periods - 1}.")
+        return self.responses[:periods, :, at, self.shock_names.index(shock)] * size
+
+    def paths(self, innovations: Array, periods: int | None = None) -> Array:
+        """Deviations from the steady state when the innovations of periods
+        0, 1, ... (shape (S, n_eps), S <= T) are all known at period 0;
+        shape (periods, n)."""
+        periods = self._periods(periods)
+        innovations = jnp.asarray(innovations)
+        if innovations.ndim != 2 or innovations.shape[1] != len(self.shock_names):  # noqa: PLR2004
+            raise ValueError(
+                f"innovations must have shape (S, {len(self.shock_names)}), got "
+                f"{innovations.shape}."
+            )
+        if innovations.shape[0] > self.periods:
+            raise ValueError(
+                f"The solution has {self.periods} periods; got innovations for "
+                f"{innovations.shape[0]}."
+            )
+        responses = self.responses[:periods, :, : innovations.shape[0]]
+        return jnp.einsum("tkse,se->tk", responses, innovations)
+
+    def _periods(self, periods: int | None) -> int:
         periods = self.periods if periods is None else periods
         if periods > self.periods:
             raise ValueError(
                 f"The solution has {self.periods} periods; asked for {periods}."
             )
-        return self.responses[:periods, :, self.shock_names.index(shock)] * size
+        return periods
 
 
-def solve_sequence_space(system: SequenceSpaceSystem) -> SequenceSpaceSolution:
-    """Solve the stacked aggregate rows for the responses to each innovation."""
-    return SequenceSpaceSolution(
-        responses=_solve(system.jacobian, system.shocks),
+def solve_sequence_space(
+    system: SequenceSpaceSystem, *, raise_on_failure: bool = True
+) -> SequenceSpaceSolution:
+    """Solve the stacked aggregate rows for the responses to each innovation,
+    and check determinacy by the winding number.
+
+    Args:
+        system: The stacked system.
+        raise_on_failure: Raise `SolverError` if the winding number is not 0.
+            Pass False inside estimation loops and inspect
+            `solution.determinate` instead.
+
+    """
+    responses, winding_number = _solve(system.jacobian, system.shocks)
+    solution = SequenceSpaceSolution(
+        responses=responses,
+        winding_number=winding_number,
         var_names=system.var_names,
         shock_names=system.shock_names,
     )
+    if raise_on_failure:
+        winding = int(winding_number)
+        if winding > 0:
+            raise SolverError(
+                f"The model is indeterminate: the winding number is {winding}."
+            )
+        if winding < 0:
+            raise SolverError(
+                f"The model has no bounded solution: the winding number is {winding}."
+            )
+    return solution
 
 
 @jax.jit
-def _solve(jacobian: Array, shocks: Array) -> Array:
+def _solve(jacobian: Array, shocks: Array) -> tuple[Array, Array]:
     periods, n = jacobian.shape[:2]
-    impulse = jnp.zeros((periods * n, shocks.shape[1])).at[:n].set(shocks)
+    impulses = jnp.kron(jnp.eye(periods), shocks)
     stacked = jacobian.reshape(periods * n, periods * n)
-    return -jnp.linalg.solve(stacked, impulse).reshape(periods, n, -1)
+    responses = -jnp.linalg.solve(stacked, impulses)
+    return responses.reshape(periods, n, periods, -1), _winding_number(jacobian)
+
+
+_WINDING_POINTS = 4096
+"""Points on the unit circle at which the winding number's symbol is
+evaluated."""
+
+
+def _winding_number(jacobian: Array) -> Array:
+    """The winding number of det A(z) around the unit circle, with
+    A(z) = sum_j H_j z^j and H_j = jacobian[t, :, t + j, :] far from the
+    boundaries, read off the middle column. For x_t = a x_{t+1} (H_0 = 1,
+    H_1 = -a) it is 1 if |a| > 1, when every path converges; for
+    x_t = rho x_{t-1} (H_-1 = -rho) it is -1 if |rho| > 1, when none does."""
+    periods = jacobian.shape[0]
+    middle = periods // 2
+    column = jacobian[:, :, middle, :]  # row t holds H_(middle - t)
+    lags = middle - jnp.arange(periods)
+    omega = 2 * jnp.pi * jnp.arange(_WINDING_POINTS) / _WINDING_POINTS
+    symbol = jnp.einsum(
+        "wt,trk->wrk", jnp.exp(1j * omega[:, None] * lags[None, :]), column
+    )
+    det = jnp.linalg.det(symbol)
+    steps = jnp.angle(jnp.roll(det, -1) / det)
+    return jnp.round(steps.sum() / (2 * jnp.pi)).astype(int)
 
 
 def sequence_space_system(
@@ -173,6 +263,98 @@ def sequence_space_system(
         var_names=layout.aggregates,
         shock_names=tuple(shock_names),
     )
+
+
+def expand_paths(
+    residuals: Residuals,
+    steady_state: Array,
+    n_shocks: int,
+    layout: Layout,
+    path: Array,
+) -> dict[str, Array]:
+    """`Model.expand_sequence` from the residuals on the full variable vector."""
+    path = jnp.asarray(path)
+    n_aggregates = len(layout.aggregates)
+    if path.ndim != 2 or path.shape[1] != n_aggregates:  # noqa: PLR2004
+        raise ValueError(f"path must have shape (T, {n_aggregates}), got {path.shape}.")
+    x = jnp.asarray(steady_state)
+    backward, distribution = _agent_paths(
+        as_partial(residuals),
+        x,
+        jnp.zeros(n_shocks, x.dtype),
+        path,
+        layout=layout,
+    )
+    periods = path.shape[0]
+    out = {name: path[:, i] for i, name in enumerate(layout.aggregates)}
+    for block, block_layout in layout.blocks.items():
+        out[f"{block}.{block_layout.backward_name}"] = backward[block].reshape(
+            periods, *block_layout.shape
+        )
+        cells = distribution[block]
+        cells = jnp.concatenate([cells, -cells.sum(-1, keepdims=True)], axis=-1)
+        out[f"{block}.next_distribution"] = cells.reshape(periods, *block_layout.shape)
+    return out
+
+
+@functools.partial(jax.jit, static_argnames=("layout",))
+def _agent_paths(
+    residuals: Callable, x: Array, eps: Array, path: Array, *, layout: Layout
+) -> tuple[dict, dict]:
+    """Per block, the backward variable and the distribution (without its last
+    cell) in periods 0 .. T-1, when the aggregates follow `path` and are at
+    the steady state before and after: the backward variable from its rows
+    backward, then the distribution from its rows forward, starting from the
+    steady state."""
+    n_aggregates = len(layout.aggregates)
+    zero = jnp.zeros(n_aggregates)
+    v_zero = {b: jnp.zeros(lay.size) for b, lay in layout.blocks.items()}
+    d_zero = {b: jnp.zeros(lay.size - 1) for b, lay in layout.blocks.items()}
+
+    def block_rows(
+        y_lag: Array, d_lag: dict, y: Array, y_lead: Array, v_lead: dict
+    ) -> dict:
+        lag = layout.join(
+            aggregates=y_lag, blocks={b: (None, d) for b, d in d_lag.items()}
+        )
+        lead = layout.join(
+            aggregates=y_lead, blocks={b: (v, None) for b, v in v_lead.items()}
+        )
+        rows = residuals(x + lag, x + layout.join(aggregates=y), x + lead, eps)
+        return layout.split(rows)[1]
+
+    def backward_rows(y_lag: Array, y: Array, y_lead: Array, v_lead: dict) -> dict:
+        rows = block_rows(y_lag, d_zero, y, y_lead, v_lead)
+        return {b: -rv for b, (rv, _) in rows.items()}
+
+    def forward_rows(
+        y_lag: Array, d_lag: dict, y: Array, y_lead: Array, v_lead: dict
+    ) -> dict:
+        rows = block_rows(y_lag, d_lag, y, y_lead, v_lead)
+        return {b: -rd for b, (_, rd) in rows.items()}
+
+    _, backward = jax.linearize(backward_rows, zero, zero, zero, v_zero)
+    _, forward = jax.linearize(forward_rows, zero, d_zero, zero, zero, v_zero)
+
+    periods = path.shape[0]
+    # y[t + 1] for t = -1 .. T + 1.
+    y = jnp.concatenate(
+        [jnp.zeros((1, n_aggregates)), path, jnp.zeros((2, n_aggregates))]
+    )
+
+    def backward_step(v_next: dict, t: Array) -> tuple[dict, dict]:
+        v = backward(y[t], y[t + 1], y[t + 2], v_next)
+        return v, v
+
+    # Periods T .. 0; period T still sees the path through its lag.
+    _, v = jax.lax.scan(backward_step, v_zero, jnp.arange(periods + 1), reverse=True)
+
+    def forward_step(d_lag: dict, t: Array) -> tuple[dict, dict]:
+        d = forward(y[t], d_lag, y[t + 1], y[t + 2], {b: v[b][t + 1] for b in v})
+        return d, d
+
+    _, d = jax.lax.scan(forward_step, d_zero, jnp.arange(periods))
+    return {b: v[b][:periods] for b in v}, d
 
 
 @functools.partial(jax.jit, static_argnames=("layout", "periods"))

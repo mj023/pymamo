@@ -54,7 +54,11 @@ from pymamo.reduction import (
     ReductionProblem,
     check_block_structure,
 )
-from pymamo.sequence_space import SequenceSpaceSystem, sequence_space_system
+from pymamo.sequence_space import (
+    SequenceSpaceSystem,
+    expand_paths,
+    sequence_space_system,
+)
 
 
 class SteadyStateError(PymamoError):
@@ -359,6 +363,33 @@ class Model:
             shock_names=self.shocks,
             periods=periods,
         )
+
+    def expand_sequence(
+        self, params: Params, steady_state: SteadyState, path: Array
+    ) -> dict[str, Array]:
+        """The agents' variables along a path of the aggregate variables in the
+        sequence space, e.g. `SequenceSpaceSolution.impulse_response`.
+
+        The aggregates are at the steady state before period 0 and from period
+        T on, and the distribution starts at the steady state.
+
+        Args:
+            params: Parameters; see `get_params_template`.
+            steady_state: The result of `steady_state`.
+            path: Deviations of the aggregate variables from the steady state,
+                shape (T, n), in the order of `SequenceSpaceSystem.var_names`.
+
+        Returns:
+            As `ReducedBasis.expand`: the aggregate variables, each of shape
+            (T,), and per block `<block>.<backward>` and
+            `<block>.next_distribution` of shape (T, n_a, n_z); the
+            distribution includes its last cell, so each deviation sums to
+            zero.
+
+        """
+        residuals = self.residual_function(params, steady_state)
+        layout = self._layout(steady_state)
+        return expand_paths(residuals, steady_state.x, len(self.shocks), layout, path)
 
     # ----------------------------------------------------------------------------
     # Internals

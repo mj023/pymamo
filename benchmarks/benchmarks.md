@@ -117,8 +117,9 @@ shown in the columns "Linearize" and "Solve":
 
 1. `Model.sequence_space`: the sequence-space Jacobians of the aggregate rows,
    with the household block eliminated (fake-news algorithm);
-2. `pymamo.solve_sequence_space`: the responses of the aggregates to a TFP
-   innovation, from the stacked system of 600 equations.
+2. `pymamo.solve_sequence_space`: the responses of the aggregates to TFP
+   innovations in each of the 300 periods, announced at period 0, from the
+   stacked system of 600 equations, and the winding number (determinacy).
 
 Each stage is timed on the first call, which includes compiling, and on a
 second call with everything compiled.
@@ -174,12 +175,12 @@ in 300 periods.
 
 | Model | Method | Variables | Reduce | Linearize | Solve | Error K (vs. sequence space) |
 |---|---|---|---|---|---|---|
-| small | Sequence space | 600 | – | 6.1 / 0.06 s | 0.12 / 0.005 s | – |
+| small | Sequence space | 600 | – | 6.3 / 0.06 s | 0.29 / 0.013 s | – |
 | small | BL | 996 | 14.0 / 0.1 s | 6.9 / 0.3 s | 11.3 / 2.8 s | 9.5e−03 |
 | small | BPOD 1e−4 | 67 | 17.1 / 0.9 s | 5.0 / 0.0 s | 7.6 / 0.0 s | 1.2e−04 |
 | small | BPOD 1e−6 | 135 | 19.4 / 1.6 s | 5.0 / 0.0 s | 8.3 / 0.0 s | 1.4e−06 |
 | small | BPOD 1e−7 | 171 | 21.6 / 2.4 s | 5.4 / 0.0 s | 8.5 / 0.0 s | 1.4e−07 |
-| hd | Sequence space | 600 | – | 14.7 / 2.1 s | 0.12 / 0.006 s | – |
+| hd | Sequence space | 600 | – | 13.5 / 2.0 s | 0.26 / 0.011 s | – |
 | hd | BPOD 1e−4 | 69 | 44.3 / 18.0 s | 4.7 / 0.4 s | 7.1 / 0.0 s | 3.6e−05 |
 | hd | BPOD 1e−6 | 137 | 50.7 / 23.0 s | 5.9 / 1.0 s | 8.0 / 0.0 s | 1.6e−07 |
 | hd | BPOD 1e−7 | 181 | 58.0 / 27.7 s | 7.0 / 1.3 s | 7.2 / 0.0 s | 1.2e−06 |
@@ -189,7 +190,7 @@ Times are first call / compiled call; "0.0 s" is below 0.05 s.
 - The full system of `small` (7,001 variables) and `hd` (about 500,000) does not
   fit in the GPU's 8 GB; reduced, both solve.
 - Compiled, the sequence space computes the impulse responses of `small` in
-  0.06 s and of `hd` in 2.1 s. BPOD at its default tolerance (1e−6) takes 1.7 s
+  0.07 s and of `hd` in 2.0 s. BPOD at its default tolerance (1e−6) takes 1.7 s
   and 24 s, almost all of it the reduction, and is accurate to about 1e−6.
 - On `hd`, BPOD at 1e−7 is less accurate than at 1e−6.
 
@@ -198,12 +199,14 @@ Times are first call / compiled call; "0.0 s" is below 0.05 s.
 SSJ's times from Table 1 of the paper (i7-10750H laptop CPU, T = 300), against
 pymamo's compiled calls:
 
-| Model | Household Jacobians: SSJ | `sequence_space`: pymamo | All impulse responses (G): SSJ | One impulse response: SSJ | `solve_sequence_space`: pymamo |
-|---|---|---|---|---|---|
-| small | 0.09 s | 0.06 s | 0.0033 s | 0.0009 s | 0.005 s |
-| hd | 10.47 s | 2.1 s | 0.0033 s | 0.0009 s | 0.006 s |
+| Model | Household Jacobians: SSJ | `sequence_space`: pymamo | All impulse responses (G): SSJ | `solve_sequence_space`: pymamo |
+|---|---|---|---|---|
+| small | 0.09 s | 0.06 s | 0.0033 s | 0.013 s |
+| hd | 10.47 s | 2.0 s | 0.0033 s | 0.011 s |
 
 - pymamo's Jacobians include all aggregate rows' dependence on every
   aggregate variable (2 × 2 blocks of 300 × 300); SSJ's are the household
-  block's outputs with respect to its inputs. `solve_sequence_space` gives the
-  responses to one innovation, comparable to SSJ's "one impulse response".
+  block's outputs with respect to its inputs.
+- `solve_sequence_space` gives the responses to innovations at every date, as
+  SSJ's G, and checks determinacy. On a 600 × 600 system it is bound by the
+  GPU's latency, not its arithmetic.

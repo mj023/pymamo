@@ -235,8 +235,10 @@ projections are Galerkin, so better conditioned, but at a far larger error.
   all 300 periods. On the 50 × 3 test model, T = 300 and T = 400 differ by
   4e-16 in the first 100 periods; what remains against the state space
   (2e-10) is the state-space solution's own error.
-- **Speed.** Compiled, 0.06 s (`small`) and 2.1 s (`hd`) for the Jacobians,
-  about 5 ms for the solve, which on this system is latency, not arithmetic.
+- **Speed.** Compiled, 0.06 s (`small`) and 2.0 s (`hd`) for the Jacobians.
+  The solve took 5 ms for the responses to an innovation at period 0, and
+  11–13 ms once it also gave those to innovations at every date (news) and
+  the winding number; on this system that is latency, not arithmetic.
   The hd sweep is the same as BPOD's first sweep; BPOD does three of them plus
   the Hankel matrix.
 - **A better reference for BPOD.** The tables used to compare BPOD on `small`
@@ -266,7 +268,7 @@ projections are Galerkin, so better conditioned, but at a far larger error.
 - **Reusing a basis across parameters,** as Bayer, Born and Luetticke do for
   estimation: a basis whose size depends on the parameters changes the shapes
   of the linear system, which recompiles linearization and solve.
-- **The sequence space beyond aggregates.** Paths of the marginal value and
-  the distribution (from the stored sweep), several and anticipated shocks,
-  and a determinacy check (conditioning of the stacked system, a winding
-  number later).
+- **Determinacy beyond the winding number.** It is read off the middle
+  column of H, so it assumes T is long enough for that column to be
+  Toeplitz, and it does not flag unit roots (a determinant that nearly
+  vanishes on the unit circle).
