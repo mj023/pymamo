@@ -192,17 +192,21 @@ def _impulse_bases(
     return backward, inputs
 
 
-# Accumulators of `_sweep`: (carry, start, v, w, data) -> carry.
+# Accumulators of `_sweep`: (carry, start, rows, v, w, data) -> carry.
 
 
-def _squared_norms(carry: dict, _start: Array, v: dict, w: dict, _data: None) -> dict:
+def _squared_norms(
+    carry: dict, _start: Array, _rows: Array, v: dict, w: dict, _data: None
+) -> dict:
     return {
         b: (nv + (v[b] ** 2).sum((0, 2)), nw + (w[b] ** 2).sum((0, 2)))
         for b, (nv, nw) in carry.items()
     }
 
 
-def _sketch(carry: dict, start: Array, v: dict, w: dict, data: tuple) -> dict:
+def _sketch(
+    carry: dict, start: Array, _rows: Array, v: dict, w: dict, data: tuple
+) -> dict:
     """Add the chunk's weighted responses times random vectors."""
     weights, (omega_v, omega_w) = data
     chunk = v[next(iter(v))].shape[0]
@@ -218,7 +222,9 @@ def _sketch(carry: dict, start: Array, v: dict, w: dict, data: tuple) -> dict:
     return out
 
 
-def _project(carry: dict, start: Array, v: dict, w: dict, data: tuple) -> dict:
+def _project(
+    carry: dict, start: Array, _rows: Array, v: dict, w: dict, data: tuple
+) -> dict:
     """Store the chunk's weighted responses in the coordinates of the ranges."""
     weights, ranges = data
     out = {}
@@ -262,15 +268,22 @@ def _sweep(
     horizon: int,
     accumulate: Callable,
 ) -> dict:
-    """Fold `accumulate(carry, start, v, w, data)` over chunks of horizons
-    h = -1, 0, 1, .... Per block, v and w have shape (chunk, n_aggregates, n):
-    the backward variable and the distribution's input when each aggregate
-    variable has a unit impulse h periods ahead, for the chunk's horizons,
-    which begin at index `start` (h + 1). Horizons beyond `horizon` are zero."""
+    """Fold `accumulate(carry, start, rows, v, w, data)` over chunks of
+    horizons h = -1, 0, 1, .... When each aggregate variable has a unit impulse
+    h periods ahead, for the chunk's horizons, which begin at index `start`
+    (h + 1):
+
+    - rows, shape (chunk, n_aggregates, n_aggregates), holds the aggregate
+      rows with the distribution at its steady state: their direct dependence
+      on the aggregates and that through the backward variables;
+    - per block, v and w, shape (chunk, n_aggregates, n), hold the backward
+      variable and the distribution's input.
+
+    Horizons beyond `horizon` are zero."""
     n_aggregates = len(layout.aggregates)
     chunk = min(_CHUNK, horizon + 2)
 
-    def responses(y_lag: Array, y: Array, y_lead: Array, v_lead: dict) -> dict:
+    def responses(y_lag: Array, y: Array, y_lead: Array, v_lead: dict) -> tuple:
         lead = layout.join(
             aggregates=y_lead, blocks={b: (v, None) for b, v in v_lead.items()}
         )
@@ -280,31 +293,34 @@ def _sweep(
             x + lead,
             eps,
         )
-        return {b: (-rv, -rd) for b, (rv, rd) in layout.split(rows)[1].items()}
+        aggregate_rows, block_rows = layout.split(rows)
+        return aggregate_rows, {b: (-rv, -rd) for b, (rv, rd) in block_rows.items()}
 
     zero = jnp.zeros(n_aggregates)
     v_zero = {b: jnp.zeros(lay.size) for b, lay in layout.blocks.items()}
     _, step = jax.linearize(responses, zero, zero, zero, v_zero)
 
-    def one(unit: Array, h: Array, v_next: dict) -> dict:
+    def one(unit: Array, h: Array, v_next: dict) -> tuple:
         return step(unit * (h == -1), unit * (h == 0), unit * (h == 1), v_next)
 
     def horizon_step(v_next: dict, h: Array) -> tuple:
-        out = jax.vmap(one, in_axes=(0, None, 0))(jnp.eye(n_aggregates), h, v_next)
+        rows, out = jax.vmap(one, in_axes=(0, None, 0))(
+            jnp.eye(n_aggregates), h, v_next
+        )
         v = {b: pair[0] for b, pair in out.items()}
-        keep = h <= horizon
-        masked = {
-            b: tuple(jnp.where(keep, part, 0.0) for part in pair)
-            for b, pair in out.items()
-        }
+        masked = jax.tree.map(
+            lambda part: jnp.where(h <= horizon, part, 0.0), (rows, out)
+        )
         return v, masked
 
     def chunk_step(carry: tuple, start: Array) -> tuple:
         acc, v_next = carry
-        v_next, out = jax.lax.scan(horizon_step, v_next, start - 1 + jnp.arange(chunk))
+        v_next, (rows, out) = jax.lax.scan(
+            horizon_step, v_next, start - 1 + jnp.arange(chunk)
+        )
         v = {b: pair[0] for b, pair in out.items()}
         w = {b: pair[1] for b, pair in out.items()}
-        return (accumulate(acc, start, v, w, data), v_next), None
+        return (accumulate(acc, start, rows, v, w, data), v_next), None
 
     v_start = {
         b: jnp.zeros((n_aggregates, lay.size)) for b, lay in layout.blocks.items()
