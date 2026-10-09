@@ -1,12 +1,14 @@
-"""Compare reductions of the household block with the full (unreduced)
-solution, on grids where the full linear system fits on the GPU.
+"""Compare reductions of the household block, and the sequence space, with the
+full (unreduced) solution, on grids where the full linear system fits on the
+GPU.
 
     pixi run -e cuda13 python benchmarks/accuracy.py --size 100x7
 
 The steady state and the full solution are computed once. Prints one JSON line:
 a list with, per reduction, the size of the reduced and the full system and the
 largest errors of the impulse responses of capital, the marginal value and the
-distribution to a TFP innovation, relative to their peaks.
+distribution to a TFP innovation, relative to their peaks. The sequence space
+gives the aggregates only.
 """
 
 import argparse
@@ -46,7 +48,26 @@ def run(size: str) -> list[dict]:
     n_full = full.n
     del full
 
-    rows = []
+    system = economy.sequence_space(calibration, steady_state, periods=PERIODS)
+    response = pm.solve_sequence_space(system).impulse_response("Z")
+    K = np.asarray(response[:, system.var_names.index("next_K")])
+    rows = [
+        {
+            "size": size,
+            "method": "sequence-space",
+            "tol": None,
+            "device": jax.devices()[0].device_kind,
+            "n": system.periods * system.n,
+            "n_full": n_full,
+            "solved": True,
+            "error_K": float(
+                np.abs(K - expected["next_K"]).max() / np.abs(expected["next_K"]).max()
+            ),
+            "error_Va": None,
+            "error_distribution": None,
+        }
+    ]
+    del system
     for method, tol in METHODS:
         basis = economy.reduce(calibration, steady_state, reduction(method, tol))
         system = economy.linearize(calibration, steady_state, basis=basis)

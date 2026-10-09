@@ -1,9 +1,10 @@
 # Benchmarks
 
 How fast pymamo computes the steady state of a heterogeneous-agent model and
-its linearized dynamics, and how accurate the reduced linearizations are. The
-steady state is compared with the Sequence-Space Jacobian (SSJ) toolkit of
-Auclert, Bardóczy, Rognlie and Straub (2021, *Econometrica*). Analysis, the
+its linearized dynamics, in the state space (reduced) and in the sequence
+space, and how accurate they are. Steady state and sequence-space Jacobians
+are compared with the Sequence-Space Jacobian (SSJ) toolkit of Auclert,
+Bardóczy, Rognlie and Straub (2021, *Econometrica*). Analysis, the
 history of the speed-ups and open ideas are in [notes.md](notes.md).
 
 ## Setup
@@ -47,6 +48,7 @@ it.
 $ pixi run -e cuda13 benchmarks [--only steady-state|linearization]
 $ pixi run -e cuda13 python benchmarks/steady_state.py --solver egm --size hd
 $ pixi run -e cuda13 python benchmarks/linearization.py --size hd --method bpod --chunk-size 32
+$ pixi run -e cuda13 python benchmarks/linearization.py --size hd --method sequence-space
 $ pixi run -e cuda13 python benchmarks/accuracy.py --size 200x7
 ```
 
@@ -101,13 +103,22 @@ solver, once per model.
 
 ## Linearization
 
-**What is timed.** At the steady state (closed-form (u′)⁻¹), three stages:
+**What is timed.** At the steady state (closed-form (u′)⁻¹), in the state
+space, three stages:
 
 1. `Model.reduce`: the reduced bases of the household block (skipped for the
    full system);
 2. `Model.linearize`: the Jacobians of the (reduced) residuals, in chunks of
    64 columns (32 on `hd`);
 3. `pymamo.solve`: the state-space solution (cyclic reduction and Newton).
+
+In the sequence space, with T = 300 periods as in the SSJ paper, two stages,
+shown in the columns "Linearize" and "Solve":
+
+1. `Model.sequence_space`: the sequence-space Jacobians of the aggregate rows,
+   with the household block eliminated (fake-news algorithm);
+2. `pymamo.solve_sequence_space`: the responses of the aggregates to a TFP
+   innovation, from the stacked system of 600 equations.
 
 Each stage is timed on the first call, which includes compiling, and on a
 second call with everything compiled.
@@ -121,29 +132,39 @@ second call with everything compiled.
   impulse responses and a balanced truncation of the distribution, with
   directions dropped below `tol` times the largest singular value.
 
+The sequence space is not a reduction: up to the truncation at T it is exact,
+but gives only the aggregates.
+
 **Accuracy.** The impulse responses of capital, the marginal value and the
 distribution over 300 periods after a TFP innovation, expanded back to the
 grid. The error is the largest absolute difference from the reference over
 all periods and grid cells, relative to the largest absolute response. On
 `100x7` and `200x7` the reference is the full linear system's solution
 (`accuracy.py`); on `small` and `hd`, where the full system does not fit, it
-is the tightest BPOD.
+is the sequence space, for capital only.
 
 ### Accuracy against the full solution
 
 | Model | Method | Variables (full) | Error K | Error Va | Error distribution |
 |---|---|---|---|---|---|
+| 100x7 | Sequence space | 600 (1,401) | 4.8e−09 | – | – |
 | 100x7 | BL | 414 (1,401) | 1.2e−02 | 1.3e−02 | 2.9e−01 |
 | 100x7 | BPOD 1e−4 | 51 (1,401) | 1.2e−04 | 1.0e−05 | 1.5e−01 |
 | 100x7 | BPOD 1e−6 | 92 (1,401) | 9.7e−07 | 8.2e−08 | 9.7e−02 |
-| 100x7 | BPOD 1e−8 | 131 (1,401) | 2.0e−08 | 1.7e−09 | 6.1e−02 |
+| 100x7 | BPOD 1e−8 | 131 (1,401) | 1.2e−08 | 1.0e−09 | 6.1e−02 |
+| 200x7 | Sequence space | 600 (2,801) | 3.8e−09 | – | – |
 | 200x7 | BL | 671 (2,801) | 9.9e−03 | 2.4e−02 | 2.1e−01 |
 | 200x7 | BPOD 1e−4 | 60 (2,801) | 1.2e−04 | 1.1e−05 | 3.0e−01 |
 | 200x7 | BPOD 1e−6 | 113 (2,801) | 9.2e−07 | 7.8e−08 | 1.7e−01 |
-| 200x7 | BPOD 1e−8 | 172 (2,801) | 2.3e−07 | 2.0e−08 | 1.4e−01 |
+| 200x7 | BPOD 1e−8 | 172 (2,801) | 6.4e−08 | 5.4e−09 | 1.4e−01 |
 
+For the sequence space, "Variables" counts the stacked unknowns: 2 aggregates
+in 300 periods.
+
+- The sequence space reproduces the full solution to about 5e−9 over all 300
+  periods, including those near T.
 - BPOD's error in the aggregates follows its tolerance, except at 1e−8 on
-  `200x7`, where it stays at 2.3e−7.
+  `200x7`, where it stays near 1e−7 (6.4e−8 in this run).
 - BPOD keeps the directions of the distribution that the aggregates respond
   to, not every cell, so the distribution's own response is reproduced less
   closely. BL's fixed copula leaves an error of about 1% in capital whatever
@@ -151,19 +172,38 @@ is the tightest BPOD.
 
 ### Timings on the SSJ models
 
-| Model | Method | Variables | Reduce | Linearize | Solve | Error K (vs. tightest BPOD) |
+| Model | Method | Variables | Reduce | Linearize | Solve | Error K (vs. sequence space) |
 |---|---|---|---|---|---|---|
-| small | BL | 996 | 12.8 / 0.1 s | 6.8 / 0.3 s | 10.2 / 2.6 s | 9.5e−03 |
-| small | BPOD 1e−4 | 67 | 16.1 / 0.8 s | 5.2 / 0.0 s | 7.3 / 0.0 s | 1.2e−04 |
-| small | BPOD 1e−6 | 135 | 18.0 / 1.5 s | 5.0 / 0.0 s | 7.7 / 0.0 s | 1.4e−06 |
-| small | BPOD 1e−7 | 171 | 19.4 / 2.2 s | 5.3 / 0.0 s | 7.1 / 0.0 s | – |
-| hd | BPOD 1e−4 | 69 | 43.1 / 17.9 s | 5.0 / 0.5 s | 7.4 / 0.0 s | 3.6e−05 |
-| hd | BPOD 1e−6 | 137 | 49.2 / 22.3 s | 6.5 / 0.9 s | 7.7 / 0.0 s | 3.6e−07 |
-| hd | BPOD 1e−7 | 181 | 56.5 / 26.7 s | 7.1 / 1.2 s | 7.4 / 0.0 s | – |
+| small | Sequence space | 600 | – | 6.1 / 0.06 s | 0.12 / 0.005 s | – |
+| small | BL | 996 | 14.0 / 0.1 s | 6.9 / 0.3 s | 11.3 / 2.8 s | 9.5e−03 |
+| small | BPOD 1e−4 | 67 | 17.1 / 0.9 s | 5.0 / 0.0 s | 7.6 / 0.0 s | 1.2e−04 |
+| small | BPOD 1e−6 | 135 | 19.4 / 1.6 s | 5.0 / 0.0 s | 8.3 / 0.0 s | 1.4e−06 |
+| small | BPOD 1e−7 | 171 | 21.6 / 2.4 s | 5.4 / 0.0 s | 8.5 / 0.0 s | 1.4e−07 |
+| hd | Sequence space | 600 | – | 14.7 / 2.1 s | 0.12 / 0.006 s | – |
+| hd | BPOD 1e−4 | 69 | 44.3 / 18.0 s | 4.7 / 0.4 s | 7.1 / 0.0 s | 3.6e−05 |
+| hd | BPOD 1e−6 | 137 | 50.7 / 23.0 s | 5.9 / 1.0 s | 8.0 / 0.0 s | 1.6e−07 |
+| hd | BPOD 1e−7 | 181 | 58.0 / 27.7 s | 7.0 / 1.3 s | 7.2 / 0.0 s | 1.2e−06 |
 
 Times are first call / compiled call; "0.0 s" is below 0.05 s.
 
 - The full system of `small` (7,001 variables) and `hd` (about 500,000) does not
   fit in the GPU's 8 GB; reduced, both solve.
-- Compiled, `small` reduces, linearizes and solves in 1.5 s with BPOD at its
-  default tolerance (1e−6); `hd` in 23 s, almost all of it the reduction.
+- Compiled, the sequence space computes the impulse responses of `small` in
+  0.06 s and of `hd` in 2.1 s. BPOD at its default tolerance (1e−6) takes 1.7 s
+  and 24 s, almost all of it the reduction, and is accurate to about 1e−6.
+- On `hd`, BPOD at 1e−7 is less accurate than at 1e−6.
+
+### Sequence space against SSJ
+
+SSJ's times from Table 1 of the paper (i7-10750H laptop CPU, T = 300), against
+pymamo's compiled calls:
+
+| Model | Household Jacobians: SSJ | `sequence_space`: pymamo | All impulse responses (G): SSJ | One impulse response: SSJ | `solve_sequence_space`: pymamo |
+|---|---|---|---|---|---|
+| small | 0.09 s | 0.06 s | 0.0033 s | 0.0009 s | 0.005 s |
+| hd | 10.47 s | 2.1 s | 0.0033 s | 0.0009 s | 0.006 s |
+
+- pymamo's Jacobians include all aggregate rows' dependence on every
+  aggregate variable (2 × 2 blocks of 300 × 300); SSJ's are the household
+  block's outputs with respect to its inputs. `solve_sequence_space` gives the
+  responses to one innovation, comparable to SSJ's "one impulse response".

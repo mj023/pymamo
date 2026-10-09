@@ -24,9 +24,11 @@ ACCURACY = ["100x7", "200x7"]
 """Grids on which reductions are compared with the full solution (the methods
 are in accuracy.py; one process per grid)."""
 
-LINEARIZATION = [  # the full system does not fit; the last row is the reference
+LINEARIZATION = [  # the full system does not fit; the sequence space is the reference
+    ("small", "sequence-space", None),
     ("small", "bl", None),
     *(("small", "bpod", tol) for tol in (1e-4, 1e-6, 1e-7)),
+    ("hd", "sequence-space", None),
     *(("hd", "bpod", tol) for tol in (1e-4, 1e-6, 1e-7)),
 ]
 """On hd, BPOD at tol 1e-8 needs nearly 200 directions for the marginal value,
@@ -69,16 +71,20 @@ def linearization() -> None:
     for r in accuracy:
         print(
             f"| {r['size']} | {_label(r)} | {r['n']} ({r['n_full']}) | "
-            f"{r['error_K']:.1e} | {r['error_Va']:.1e} | "
-            f"{r['error_distribution']:.1e} |"
+            f"{r['error_K']:.1e} | {_error(r['error_Va'])} | "
+            f"{_error(r['error_distribution'])} |"
         )
 
     rows = [
         _run("linearization.py", *_options(size, method, tol))
         for size, method, tol in LINEARIZATION
     ]
-    reference = {r["size"]: np.asarray(r["K"]) for r in rows}  # last row per size
-    print("\n| Model | Method | n | Reduce | Linearize | Solve | K vs. tightest BPOD |")
+    reference = {
+        r["size"]: np.asarray(r["K"]) for r in rows if r["method"] == "sequence-space"
+    }
+    print(
+        "\n| Model | Method | n | Reduce | Linearize | Solve | K vs. sequence space |"
+    )
     print("|---|---|---|---|---|---|---|")
     for r in rows:
         K, ref = np.asarray(r["K"]), reference[r["size"]]
@@ -101,10 +107,18 @@ def _options(size: str, method: str, tol: float | None) -> list[str]:
 
 
 def _label(row: dict) -> str:
+    if row["method"] == "sequence-space":
+        return "Sequence space"
     return "BL" if row["method"] == "bl" else f"BPOD {row['tol'] or 1e-6:.0e}"
 
 
+def _error(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1e}"
+
+
 def _seconds(row: dict, stage: str) -> str:
+    if f"{stage}_first_s" not in row:
+        return "-"
     first, compiled = row[f"{stage}_first_s"], row.get(f"{stage}_compiled_s")
     return f"{first:.1f} s" if compiled is None else f"{first:.1f} / {compiled:.1f} s"
 

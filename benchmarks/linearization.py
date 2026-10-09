@@ -1,12 +1,14 @@
 """Time the linearization of the Krusell-Smith benchmark economy, with or
 without a reduction of the household block, and the solution of the linear
-system.
+system; or, with `--method sequence-space`, the sequence-space Jacobians
+(as "linearize") and the solution of the stacked system (as "solve").
 
     pixi run -e cuda13 python benchmarks/linearization.py --size hd --method bpod
 
-Prints one JSON line: the size of the linear system; the first call of each
-stage (which includes compiling) and the median of the following calls; and
-the impulse response of capital to a TFP innovation.
+Prints one JSON line: the size of the linear system (for the sequence space,
+the number of stacked unknowns); the first call of each stage (which includes
+compiling) and the median of the following calls; and the impulse response of
+capital to a TFP innovation.
 """
 
 import argparse
@@ -27,12 +29,20 @@ PERIODS = 300
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--size", choices=list(SIZES), default="small")
-    parser.add_argument("--method", choices=["full", "bl", "bpod"], default="bpod")
+    parser.add_argument(
+        "--method", choices=["full", "bl", "bpod", "sequence-space"], default="bpod"
+    )
     parser.add_argument("--tol", type=float, default=None, help="BPOD tolerance")
+    parser.add_argument(
+        "--periods", type=int, default=PERIODS, help="T of the sequence space"
+    )
     parser.add_argument("--chunk-size", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=1)
     args = parser.parse_args()
-    print(json.dumps(run(args)))
+    if args.method == "sequence-space":
+        print(json.dumps(run_sequence_space(args)))
+    else:
+        print(json.dumps(run(args)))
 
 
 def reduction(method: str, tol: float | None = None) -> ReductionMethod | None:
@@ -92,6 +102,44 @@ def run(args: argparse.Namespace) -> dict:
             if len(v) > 1
         },
         "K": np.asarray(paths["next_K"]).tolist(),
+    }
+
+
+def run_sequence_space(args: argparse.Namespace) -> dict:
+    economy = model("egm", args.size)
+    calibration = params(args.size)
+    steady_state = economy.steady_state(calibration, initial_guess={"K": 3.0})
+
+    times = {"linearize": [], "solve": []}
+    for repeat in range(1 + args.repeats):
+        if repeat:
+            del system, solution  # noqa: F821
+        start = time.perf_counter()
+        system = economy.sequence_space(calibration, steady_state, periods=args.periods)
+        jax.block_until_ready(system.jacobian)
+        linearized = time.perf_counter()
+        solution = pm.solve_sequence_space(system)
+        jax.block_until_ready(solution.responses)
+        solved = time.perf_counter()
+        times["linearize"].append(linearized - start)
+        times["solve"].append(solved - linearized)
+
+    response = solution.impulse_response("Z", min(PERIODS, args.periods))
+    return {
+        "size": args.size,
+        "method": args.method,
+        "tol": None,
+        "periods": args.periods,
+        "device": jax.devices()[0].device_kind,
+        "n": system.periods * system.n,
+        "solved": True,
+        **{f"{k}_first_s": round(v[0], 3) for k, v in times.items()},
+        **{
+            f"{k}_compiled_s": round(statistics.median(v[1:]), 3)
+            for k, v in times.items()
+            if len(v) > 1
+        },
+        "K": np.asarray(response[:, system.var_names.index("next_K")]).tolist(),
     }
 
 

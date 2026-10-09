@@ -177,7 +177,9 @@ Later calls (first call excluded) before and after the recompilation fix:
 ## Linearization: BPOD's accuracy floor
 
 On `200x7`, BPOD's error in the response of capital stops following its
-tolerance below 1e-6: it is 2.3e-7 at tol 1e-8 in the benchmark. A
+tolerance below 1e-6: it is 2.3e-7 at tol 1e-8 in one benchmark run and 6.4e-8
+in the next (GPU scatter-adds are not deterministic, and the floor is made of
+rounding). A
 diagnosis (all on `200x7`, errors relative to the peak response):
 
 - **Not the reference.** Two more Newton steps on the full solution change
@@ -217,6 +219,34 @@ measured; their second stage (principal components of the first stage's
 solution) can only make the model smaller, not more accurate. Their
 projections are Galerkin, so better conditioned, but at a far larger error.
 
+## Linearization: the sequence space
+
+- **How.** `Model.sequence_space` computes the sequence-space Jacobian of the
+  aggregate rows from the same residual function as everything else, by the
+  fake-news algorithm: one backward sweep over T horizons (BPOD's, which now
+  also returns the aggregate rows), with the expectation vectors of the
+  distribution stored (T × 250,000 values on `hd`, 600 MB) and multiplied with
+  each chunk of the distribution's inputs as the sweep produces them, so the
+  inputs are never stored. With end-of-period storage, rows dated t depend on
+  aggregates at t − 1, so the fake news has an extra column for an impulse one
+  period before the first. The stacked system (600 × 600) is solved densely on
+  the GPU.
+- **Accuracy.** Against the full solution on `100x7` and `200x7`, 5e-9 over
+  all 300 periods. On the 50 × 3 test model, T = 300 and T = 400 differ by
+  4e-16 in the first 100 periods; what remains against the state space
+  (2e-10) is the state-space solution's own error.
+- **Speed.** Compiled, 0.06 s (`small`) and 2.1 s (`hd`) for the Jacobians,
+  about 5 ms for the solve, which on this system is latency, not arithmetic.
+  The hd sweep is the same as BPOD's first sweep; BPOD does three of them plus
+  the Hankel matrix.
+- **A better reference for BPOD.** The tables used to compare BPOD on `small`
+  and `hd` with BPOD at 1e-7. Against the sequence space, on `hd` BPOD at
+  1e-7 (1.2e-6) is less accurate than at 1e-6 (1.6e-7), and BPOD at 1e-6 was
+  more accurate than the old reference made it look (3.6e-7). On `small` the
+  errors follow the tolerance down to 1e-7. Why `hd` at 1e-7 is worse is not
+  diagnosed; candidates are BPOD's floor (above) and the sketch, whose 200
+  columns are close to the directions the marginal value needs at 1e-7.
+
 ## Open ideas
 
 - **Tolerances.** The steady state's are four orders of magnitude stricter
@@ -236,3 +266,7 @@ projections are Galerkin, so better conditioned, but at a far larger error.
 - **Reusing a basis across parameters,** as Bayer, Born and Luetticke do for
   estimation: a basis whose size depends on the parameters changes the shapes
   of the linear system, which recompiles linearization and solve.
+- **The sequence space beyond aggregates.** Paths of the marginal value and
+  the distribution (from the stored sweep), several and anticipated shocks,
+  and a determinacy check (conditioning of the stacked system, a winding
+  number later).
