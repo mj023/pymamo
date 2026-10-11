@@ -25,6 +25,7 @@ from pymamo.model import (  # noqa: E402
     SteadyState,
     SteadyStateError,
 )
+from pymamo.perfect_foresight import PerfectForesightPath  # noqa: E402
 from pymamo.processes import RouwenhorstAR1Process  # noqa: E402
 from pymamo.reduction import (  # noqa: E402
     BlockReduction,
@@ -66,6 +67,7 @@ __all__ = [
     "LiquidMargin",
     "LogSpacedGrid",
     "Model",
+    "PerfectForesightPath",
     "Projection",
     "PymamoError",
     "ReducedBasis",

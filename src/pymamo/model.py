@@ -42,9 +42,10 @@ from pymamo._egm import EGMGrid
 from pymamo._params import Params
 from pymamo._structure import AGENT_INPUTS, analyze, period_graph
 from pymamo.agents import Agents
-from pymamo.exceptions import PymamoError
+from pymamo.exceptions import PymamoError, SolverError
 from pymamo.linear_system import LinearSystem
 from pymamo.linearize import linearize
+from pymamo.perfect_foresight import PerfectForesightPath, perfect_foresight_path
 from pymamo.processes import Process
 from pymamo.reduction import (
     BlockLayout,
@@ -390,6 +391,92 @@ class Model:
         residuals = self.residual_function(params, steady_state)
         layout = self._layout(steady_state)
         return expand_paths(residuals, steady_state.x, len(self.shocks), layout, path)
+
+    def perfect_foresight(
+        self,
+        params: Params,
+        steady_state: SteadyState,
+        *,
+        innovations: Array | None = None,
+        initial: SteadyState | None = None,
+        system: SequenceSpaceSystem | None = None,
+        periods: int = 300,
+        tol: float = 1e-10,
+        max_iter: int = 50,
+        agents: bool = False,
+        raise_on_failure: bool = True,
+    ) -> PerfectForesightPath:
+        """The nonlinear path of the economy when every innovation is known at
+        period 0 (see `pymamo.perfect_foresight`).
+
+        The path starts from `initial` and is at `steady_state` from period T
+        on. With innovations, it is the nonlinear response to temporary
+        shocks; with `initial` the steady state of other parameters, the
+        transition to `steady_state` after a permanent change to `params`.
+
+        Args:
+            params: Parameters in effect from period 0 on.
+            steady_state: The steady state under `params`, where the path ends.
+            innovations: Shape (S, n_eps) with S <= T: the innovations of
+                periods 0 .. S-1. Default: none.
+            initial: Where period 0 starts: the stored aggregates and
+                distributions at the end of period -1 are this steady state's.
+                It must have the same grids. Default: `steady_state`.
+            system: The sequence-space Jacobian used for the quasi-Newton
+                steps; its T is the path's. Default:
+                `sequence_space(params, steady_state, periods=periods)`.
+            periods: T, if `system` is not given.
+            tol: Largest absolute aggregate row along the path.
+            max_iter: Maximum quasi-Newton steps.
+            agents: Also return the agents' variables along the path.
+            raise_on_failure: Raise `SolverError` if the path does not
+                converge; otherwise check `converged`.
+
+        """
+        if system is None:
+            system = self.sequence_space(params, steady_state, periods=periods)
+        initial = steady_state if initial is None else initial
+        layout = self._layout(steady_state)
+        if self._layout(initial) != layout:
+            raise ValueError(
+                "initial must have the same variables and grids as steady_state."
+            )
+        n_shocks = len(self.shocks)
+        if innovations is None:
+            innovations = jnp.zeros((0, n_shocks))
+        innovations = jnp.asarray(innovations, dtype=float)
+        if innovations.ndim != 2 or innovations.shape[1] != n_shocks:  # noqa: PLR2004
+            raise ValueError(
+                f"innovations must have shape (S, {n_shocks}), got {innovations.shape}."
+            )
+        if innovations.shape[0] > system.periods:
+            raise ValueError(
+                f"The path has {system.periods} periods; got innovations for "
+                f"{innovations.shape[0]}."
+            )
+        innovations = (
+            jnp.zeros((system.periods, n_shocks))
+            .at[: innovations.shape[0]]
+            .set(innovations)
+        )
+        path = perfect_foresight_path(
+            self.residual_function(params, steady_state),
+            layout=layout,
+            initial=initial.x,
+            terminal=steady_state.x,
+            system=system,
+            innovations=innovations,
+            tol=tol,
+            max_iter=max_iter,
+            agents=agents,
+        )
+        if raise_on_failure and not bool(path.converged):
+            raise SolverError(
+                f"The perfect-foresight path did not converge in {int(path.n_iter)} "
+                f"steps: the largest aggregate row is {float(path.residual):.1e}, "
+                f"above tol={tol:g}."
+            )
+        return path
 
     # ----------------------------------------------------------------------------
     # Internals

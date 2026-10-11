@@ -1,7 +1,7 @@
 """Run every benchmark, each timing in its own process, and print Markdown
 tables (as in benchmarks.md).
 
-    pixi run -e cuda13 benchmarks [--only steady-state|linearization]
+    pixi run -e cuda13 benchmarks [--only steady-state|linearization|perfect-foresight]
 """
 
 import argparse
@@ -37,12 +37,16 @@ the limit of its default sketch."""
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--only", choices=["steady-state", "linearization"])
+    parser.add_argument(
+        "--only", choices=["steady-state", "linearization", "perfect-foresight"]
+    )
     args = parser.parse_args()
-    if args.only != "linearization":
+    if args.only in {None, "steady-state"}:
         steady_state()
-    if args.only != "steady-state":
+    if args.only in {None, "linearization"}:
         linearization()
+    if args.only in {None, "perfect-foresight"}:
+        perfect_foresight()
 
 
 def steady_state() -> None:
@@ -93,6 +97,18 @@ def linearization() -> None:
             f"{_seconds(r, 'reduce')} | {_seconds(r, 'linearize')} | "
             f"{_seconds(r, 'solve')} | "
             f"{np.abs(K - ref).max() / np.abs(ref).max():.1e} |"
+        )
+    print(f"\nDevice: {rows[0]['device']}")
+
+
+def perfect_foresight() -> None:
+    rows = [_run("perfect_foresight.py", "--size", size) for size in ("small", "hd")]
+    print("\n| Model | First call | Compiled | Quasi-Newton steps | SSJ (paper) |")
+    print("|---|---|---|---|---|")
+    for r in rows:
+        print(
+            f"| {r['size']} | {r['first_call_s']:.2f} s | {r['compiled_s']:.2f} s | "
+            f"{r['n_iter']} | {r['ssj_paper_s']} s |"
         )
     print(f"\nDevice: {rows[0]['device']}")
 

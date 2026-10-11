@@ -249,6 +249,23 @@ projections are Galerkin, so better conditioned, but at a far larger error.
   diagnosed; candidates are BPOD's floor (above) and the sketch, whose 200
   columns are close to the directions the marginal value needs at 1e-7.
 
+## Perfect foresight
+
+- **How.** `Model.perfect_foresight` evaluates the aggregate rows along a path
+  with the same residual function as everything else: each block's rows are
+  its variable minus what the period implies, so evaluating them at the
+  terminal steady state's values gives the backward variable (backward scan)
+  and the distribution (forward scan, which also gives the aggregate rows).
+  Quasi-Newton steps use the LU factorization of the steady state's
+  sequence-space Jacobian. The whole solve is one compiled function.
+- **Accuracy.** On the 50 × 3 test model: the central difference of ±0.01
+  standard-deviation shocks matches the linear response to 9e-10; a 1% TFP
+  shock is 0.7% asymmetric (3% at 5%); a transition after a 0.1% lower
+  discount factor converges in 5 steps, and T = 300 and T = 500 agree to
+  1e-9 of the change in capital over the first 100 periods.
+- **Speed.** Latency-bound on `small` (0.4 ms per sequential residual call,
+  2,400 calls), so a third of SSJ's speed; on `hd` five times faster.
+
 ## Open ideas
 
 - **Tolerances.** The steady state's are four orders of magnitude stricter
@@ -272,3 +289,13 @@ projections are Galerkin, so better conditioned, but at a far larger error.
   column of H, so it assumes T is long enough for that column to be
   Toeplitz, and it does not flag unit roots (a determinant that nearly
   vanishes on the unit circle).
+- **Faster perfect foresight on small grids.**
+  - Start from the linear solution instead of the steady state, saving one
+    of the four evaluations; the first step from the steady state is the
+    linear solution up to the steady state's own residual.
+  - Batch paths (several shocks or sizes) with `vmap`; on `small` a batch
+    should cost about as much as one path.
+  - Check that the backward scan does not compute the distribution and the
+    aggregate rows it discards.
+- **Parameter paths.** Announced or gradual parameter changes need parameters
+  that vary over the path; today they are constant from period 0 on.

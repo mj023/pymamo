@@ -1,8 +1,8 @@
 # Benchmarks
 
-How fast pymamo computes the steady state of a heterogeneous-agent model and
-its linearized dynamics, in the state space (reduced) and in the sequence
-space, and how accurate they are. Steady state and sequence-space Jacobians
+How fast pymamo computes the steady state of a heterogeneous-agent model, its
+linearized dynamics, in the state space (reduced) and in the sequence space,
+and its nonlinear perfect-foresight responses, and how accurate they are. Steady state and sequence-space Jacobians
 are compared with the Sequence-Space Jacobian (SSJ) toolkit of Auclert,
 Bardóczy, Rognlie and Straub (2021, *Econometrica*). Analysis, the
 history of the speed-ups and open ideas are in [notes.md](notes.md).
@@ -45,11 +45,12 @@ it.
 **Running.**
 
 ```console
-$ pixi run -e cuda13 benchmarks [--only steady-state|linearization]
+$ pixi run -e cuda13 benchmarks [--only steady-state|linearization|perfect-foresight]
 $ pixi run -e cuda13 python benchmarks/steady_state.py --solver egm --size hd
 $ pixi run -e cuda13 python benchmarks/linearization.py --size hd --method bpod --chunk-size 32
 $ pixi run -e cuda13 python benchmarks/linearization.py --size hd --method sequence-space
 $ pixi run -e cuda13 python benchmarks/accuracy.py --size 200x7
+$ pixi run -e cuda13 python benchmarks/perfect_foresight.py --size hd
 ```
 
 Every timing runs in its own process, so that its first call includes
@@ -210,3 +211,29 @@ pymamo's compiled calls:
 - `solve_sequence_space` gives the responses to innovations at every date, as
   SSJ's G, and checks determinacy. On a 600 × 600 system it is bound by the
   GPU's latency, not its arithmetic.
+
+## Perfect foresight
+
+**What is timed.** One call of `Model.perfect_foresight`: the nonlinear
+response to a 1% TFP shock (an innovation of one standard deviation),
+announced at period 0, over T = 300 periods, until every aggregate row is
+below 1e−8, as in the SSJ paper. The quasi-Newton steps use the
+sequence-space Jacobian, computed beforehand and not timed (see above).
+"Compiled" is the median of three calls after the first.
+
+**SSJ reference.** The paper's Table 1, "Nonlinear impulse responses", for
+the same shock: 0.32 s (`small`) and 27.85 s (`hd`).
+
+### Results
+
+| Model | First call | Compiled | Quasi-Newton steps | SSJ (paper) |
+|---|---|---|---|---|
+| small | 1.83 s | 0.92 s | 3 | 0.32 s |
+| hd | 6.24 s | **5.28 s** | 3 | 27.85 s |
+
+- Each step evaluates the aggregate rows along the path: the households
+  backward over 301 periods, the distribution forward over 300. Four
+  evaluations take 2,400 sequential residual calls.
+- On `small`, a residual call takes about 0.4 ms, mostly latency, and pymamo
+  is about three times slower than SSJ's paper time; on `hd` about five times
+  faster.
