@@ -56,9 +56,13 @@ from pymamo.reduction import (
     check_block_structure,
 )
 from pymamo.sequence_space import (
+    SequenceSpaceSolution,
     SequenceSpaceSystem,
+    build_sequence_space_system,
     expand_paths,
+    sequence_space_structure,
     sequence_space_system,
+    solve_sequence_space,
 )
 
 
@@ -233,16 +237,12 @@ class Model:
             )
             for b in self.agents
         }
-        x = jnp.concatenate(
-            [
-                jnp.asarray([values[n] for n in self._structure.stored]).reshape(-1),
-                *(
-                    jnp.concatenate([a.backward.ravel(), a.distribution.ravel()[:-1]])
-                    for a in agents.values()
-                ),
-            ]
+        return SteadyState(
+            values=values,
+            agents=agents,
+            x=self._steady_state_vector(out),
+            n_iter=out["n_iter"],
         )
-        return SteadyState(values=values, agents=agents, x=x, n_iter=out["n_iter"])
 
     def residual_function(
         self, params: Params, steady_state: SteadyState
@@ -364,6 +364,104 @@ class Model:
             shock_names=self.shocks,
             periods=periods,
         )
+
+    def sequence_space_function(
+        self,
+        params: Params,
+        steady_state: SteadyState,
+        *,
+        periods: int = 300,
+        tol: float = 1e-9,
+        vfi_tol: float = 1e-12,
+        distribution_tol: float = 1e-14,
+        max_iter: int = 50,
+    ) -> Callable[[Params], tuple[SequenceSpaceSolution, dict[str, Array]]]:
+        """A pure function from the parameters to the solution in the sequence
+        space, for estimation: it can be compiled, batched over parameter
+        draws with `vmap` and differentiated.
+
+        For each parameter draw it solves the steady state (starting from
+        `steady_state`), computes the sequence-space Jacobian and solves the
+        stacked system, as `steady_state`, `sequence_space` and
+        `solve_sequence_space` do. What does not change with the parameters
+        is checked here once, at `params` and `steady_state`: the block
+        structure, which rows see the distributions, which rows the
+        innovations enter. The grids' sizes must not change with the
+        parameters.
+
+        Failures do not raise; the function returns `(solution, info)`, where
+        `info` holds:
+
+        - `steady_state`: the aggregate variables at the steady state, shape
+          (n,), in the order of `solution.var_names`;
+        - `steady_state_residual`: the largest absolute aggregate residual;
+        - `converged`: whether the steady state was found within the
+          tolerances;
+        - `determinate`: whether the winding number is zero.
+
+        Args:
+            params: Parameters at which the structure is checked.
+            steady_state: The steady state under `params`; also the starting
+                point of every steady-state solve.
+            periods: T.
+            tol, vfi_tol, distribution_tol, max_iter: As in `steady_state`.
+
+        """
+        residuals = self.residual_function(params, steady_state)
+        layout = self._layout(steady_state)
+        check_block_structure(residuals, steady_state.x, len(self.shocks), layout)
+        rows, exogenous_rows = sequence_space_structure(
+            residuals, steady_state.x, layout=layout, shock_names=self.shocks
+        )
+        start = jnp.asarray([steady_state.values[n] for n in self._searched])
+        initial = {
+            b: {"V": a.backward, "D": a.distribution}
+            for b, a in steady_state.agents.items()
+        }
+
+        def solve(params: Params) -> tuple[SequenceSpaceSolution, dict[str, Array]]:
+            model_params, block_params = self._structure.params.resolve(params)
+            grids = self._build_grids(block_params)
+            out = self._steady_state_solver(
+                start,
+                model_params,
+                block_params,
+                grids,
+                initial,
+                tol=tol,
+                vfi_tol=vfi_tol,
+                distribution_tol=distribution_tol,
+                max_iter=max_iter,
+            )
+            x = self._steady_state_vector(out)
+            system = build_sequence_space_system(
+                jax.tree_util.Partial(
+                    self._residuals, model_params, block_params, grids
+                ),
+                x,
+                rows=rows,
+                exogenous_rows=exogenous_rows,
+                layout=layout,
+                shock_names=self.shocks,
+                periods=periods,
+            )
+            solution = solve_sequence_space(system, raise_on_failure=False)
+            residual = jnp.abs(out["residuals"]).max(initial=0.0)
+            converged = residual <= tol
+            for block in self.agents:
+                converged &= (
+                    out["vfi_converged"][block]
+                    & out["distribution_converged"][block]
+                    & jnp.all(jnp.isfinite(out["V"][block]))
+                )
+            return solution, {
+                "steady_state": layout.split(x)[0],
+                "steady_state_residual": residual,
+                "converged": converged,
+                "determinate": solution.determinate,
+            }
+
+        return solve
 
     def expand_sequence(
         self, params: Params, steady_state: SteadyState, path: Array
@@ -526,6 +624,20 @@ class Model:
                 )
                 for block, agents in steady_state.agents.items()
             },
+        )
+
+    def _steady_state_vector(self, out: Mapping[str, Any]) -> Array:
+        """The full variable vector x from the output of the steady-state
+        solver."""
+        values = out["values"]
+        return jnp.concatenate(
+            [
+                jnp.asarray([values[n] for n in self._structure.stored]).reshape(-1),
+                *(
+                    jnp.concatenate([out["V"][b].ravel(), out["D"][b].ravel()[:-1]])
+                    for b in self.agents
+                ),
+            ]
         )
 
     def _make_residuals(self) -> Callable[..., Array]:

@@ -320,18 +320,45 @@ def sequence_space_system(
         BlockStructureError: If an innovation enters the agents' rows.
 
     """
+    rows, exogenous_rows = sequence_space_structure(
+        residuals, steady_state, layout=layout, shock_names=shock_names
+    )
+    return build_sequence_space_system(
+        residuals,
+        steady_state,
+        rows=rows,
+        exogenous_rows=exogenous_rows,
+        layout=layout,
+        shock_names=shock_names,
+        periods=periods,
+    )
+
+
+def sequence_space_structure(
+    residuals: Residuals,
+    steady_state: Array,
+    *,
+    layout: Layout,
+    shock_names: tuple[str, ...],
+) -> tuple[dict[str, Array], tuple[int, ...] | None]:
+    """What `build_sequence_space_system` needs to know about the model's
+    structure, which does not change with its parameters: per block, the
+    aggregate rows that see its distribution, and the rows the innovations
+    enter (`SequenceSpaceSystem.exogenous_rows`).
+
+    Raises:
+        BlockStructureError: If an innovation enters the agents' rows.
+
+    """
     residuals = as_partial(residuals)
     x = jnp.asarray(steady_state)
     eps = jnp.zeros(len(shock_names), x.dtype)
-    observed, rows = {}, {}
+    rows = {}
     for block in layout.blocks:
         m_t = _observed_rows(residuals, x, eps, layout=layout, block=block)
         keep = np.flatnonzero(np.asarray(jnp.abs(m_t).max(axis=0) > 0))
-        observed[block] = m_t[:, keep]
         rows[block] = jnp.asarray(keep, dtype=int)
-    jacobian, shocks = _jacobian(
-        residuals, x, eps, observed, rows, layout=layout, periods=periods
-    )
+    shocks = _shock_rows(residuals, x, eps)
     aggregate_rows, block_rows = layout.split(shocks.T)
     for block, pair in block_rows.items():
         if any(float(jnp.abs(part).max(initial=0.0)) > 0 for part in pair):
@@ -339,14 +366,44 @@ def sequence_space_system(
                 f"Innovations enter the rows of {block!r}; the sequence space "
                 "needs them to enter only the aggregate rows."
             )
-    shocks = aggregate_rows.T
+    return rows, _exogenous_rows(aggregate_rows.T, layout.aggregates, shock_names)
+
+
+def build_sequence_space_system(
+    residuals: Residuals,
+    steady_state: Array,
+    *,
+    rows: dict[str, Array],
+    exogenous_rows: tuple[int, ...] | None,
+    layout: Layout,
+    shock_names: tuple[str, ...],
+    periods: int,
+) -> SequenceSpaceSystem:
+    """The system, given `sequence_space_structure`; a pure function of the
+    residuals and the steady state, which can be compiled and batched."""
+    residuals = as_partial(residuals)
+    x = jnp.asarray(steady_state)
+    eps = jnp.zeros(len(shock_names), x.dtype)
+    observed = {
+        b: _observed_rows(residuals, x, eps, layout=layout, block=b)[:, rows[b]]
+        for b in layout.blocks
+    }
+    jacobian = _jacobian(
+        residuals, x, eps, observed, rows, layout=layout, periods=periods
+    )
     return SequenceSpaceSystem(
         jacobian=jacobian,
-        shocks=shocks,
+        shocks=layout.split(_shock_rows(residuals, x, eps).T)[0].T,
         var_names=layout.aggregates,
         shock_names=tuple(shock_names),
-        exogenous_rows=_exogenous_rows(shocks, layout.aggregates, shock_names),
+        exogenous_rows=exogenous_rows,
     )
+
+
+@jax.jit
+def _shock_rows(residuals: Callable, x: Array, eps: Array) -> Array:
+    """The derivative of all rows with respect to the innovations, (n, n_eps)."""
+    return jax.jacfwd(lambda e: residuals(x, x, x, e))(eps)
 
 
 def _exogenous_rows(
@@ -465,10 +522,9 @@ def _jacobian(
     *,
     layout: Layout,
     periods: int,
-) -> tuple[Array, Array]:
-    """The jacobian and the derivative of all rows with respect to the
-    innovations; per block, `observed` holds the nonzero columns of M^T and
-    `rows` the aggregate rows they belong to."""
+) -> Array:
+    """The jacobian; per block, `observed` holds the nonzero columns of M^T
+    and `rows` the aggregate rows they belong to."""
     n_aggregates = len(layout.aggregates)
     n_horizons = _n_horizons(periods - 1)
     expectations = {
@@ -498,8 +554,7 @@ def _jacobian(
         return current, current
 
     _, h = jax.lax.scan(diagonal, jnp.zeros_like(fake[0]), fake)
-    shocks = jax.jacfwd(lambda e: residuals(x, x, x, e))(eps)
-    return jnp.moveaxis(h[:, 1:], 2, 1), shocks
+    return jnp.moveaxis(h[:, 1:], 2, 1)
 
 
 def _expectation_vectors(

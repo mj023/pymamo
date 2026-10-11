@@ -2,7 +2,8 @@
 
 How fast pymamo computes the steady state of a heterogeneous-agent model, its
 linearized dynamics, in the state space (reduced) and in the sequence space,
-and its nonlinear perfect-foresight responses, and how accurate they are. Steady state and sequence-space Jacobians
+its nonlinear perfect-foresight responses and the likelihood over parameter
+draws, and how accurate they are. Steady state and sequence-space Jacobians
 are compared with the Sequence-Space Jacobian (SSJ) toolkit of Auclert,
 Bardóczy, Rognlie and Straub (2021, *Econometrica*). Analysis, the
 history of the speed-ups and open ideas are in [notes.md](notes.md).
@@ -45,12 +46,13 @@ it.
 **Running.**
 
 ```console
-$ pixi run -e cuda13 benchmarks [--only steady-state|linearization|perfect-foresight]
+$ pixi run -e cuda13 benchmarks [--only steady-state|linearization|perfect-foresight|estimation]
 $ pixi run -e cuda13 python benchmarks/steady_state.py --solver egm --size hd
 $ pixi run -e cuda13 python benchmarks/linearization.py --size hd --method bpod --chunk-size 32
 $ pixi run -e cuda13 python benchmarks/linearization.py --size hd --method sequence-space
 $ pixi run -e cuda13 python benchmarks/accuracy.py --size 200x7
 $ pixi run -e cuda13 python benchmarks/perfect_foresight.py --size hd
+$ pixi run -e cuda13 python benchmarks/estimation.py --size small --batches 1 4 16
 ```
 
 Every timing runs in its own process, so that its first call includes
@@ -237,3 +239,27 @@ the same shock: 0.32 s (`small`) and 27.85 s (`hd`).
 - On `small`, a residual call takes about 0.4 ms, mostly latency, and pymamo
   is about three times slower than SSJ's paper time; on `hd` about five times
   faster.
+
+## Estimation
+
+**What is timed.** Likelihood evaluations over draws of the discount factor
+(±0.2% around the calibration), batched with `vmap` over the pure function
+from `Model.sequence_space_function`. Each draw solves its steady state
+(starting from the calibrated one), computes the sequence-space Jacobian
+(T = 300), solves the stacked system and evaluates the Gaussian likelihood of
+200 periods of capital and TFP. "Compiled" is the median of three calls
+after the first.
+
+### Results
+
+| Model | Batch | First call | Compiled, per batch | Per draw |
+|---|---|---|---|---|
+| small | 1 | 15.7 s | 0.52 s | 0.52 s |
+| small | 4 | 15.6 s | 1.04 s | **0.26 s** |
+| small | 16 | 20.6 s | 5.65 s | 0.35 s |
+
+- Four draws in a batch cost about as much as one. Larger batches are slower
+  per draw: every steady-state loop runs until its slowest draw has
+  converged.
+- `hd` is not measured: each draw needs about 600 MB for the expectation
+  vectors.

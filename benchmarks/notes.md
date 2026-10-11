@@ -266,6 +266,64 @@ projections are Galerkin, so better conditioned, but at a far larger error.
 - **Speed.** Latency-bound on `small` (0.4 ms per sequential residual call,
   2,400 calls), so a third of SSJ's speed; on `hd` five times faster.
 
+## Estimation: batching over parameter draws
+
+- **Shock parameters.** With the responses to exogenous paths
+  (`SequenceSpaceSolution.exogenous_jacobian`), a draw of the shock processes
+  needs no new solve: impulses, a matrix product, autocovariances by FFT and
+  a Cholesky factorization. On the 50 × 3 test model (200 periods, 2
+  observables) a likelihood takes 2.4 ms alone and 0.31 ms per draw in a
+  `vmap` batch of 256: about 8× the throughput.
+- **Model parameters.** `Model.sequence_space_function` makes the whole
+  chain (steady state, Jacobians, solve) one pure function that `vmap` can
+  batch. On `small`, over draws of the discount factor (±0.2%), steady state
+  to likelihood per draw:
+
+  | Batch | Per batch | Per draw |
+  |---|---|---|
+  | 1 | 0.52 s | 0.52 s |
+  | 4 | 1.04 s | 0.26 s |
+  | 16 | 5.65 s | 0.35 s |
+  | 64 | stopped after 4.5 min | above 1 s |
+
+  By stage, per draw (batch 4 → 16): steady state 215 → 505 ms, Jacobians
+  21 → 19 ms (60 ms alone), solve 7.0 → 4.8 ms, likelihood 0.7 → 0.4 ms. The
+  Jacobians, solve and likelihood batch well; the steady state does not.
+- **Why, from a profile** (`jax.profiler` traces through CUPTI, one compiled
+  call each; Nsight Compute's hardware counters are restricted to root on
+  this machine). "Busy" is the share of the call during which a kernel runs;
+  "fill" compares a kernel's threads with the 30,720 the GPU's 20 SMs hold.
+
+  | `small` | Kernels per call | Busy | Fill while busy | Mean kernel |
+  |---|---|---|---|---|
+  | Steady state, batch 1 | 343,000 | 42% | 5% | 1.4 µs |
+  | Steady state, batch 4 | 275,000 | 53% | 20% | 2.1 µs |
+  | Steady state, batch 16 | 736,000 | 78% | 52% | 5.7 µs |
+  | Jacobians, batch 1 | 11,000 | 93% | 21% | 3.2 µs |
+  | Jacobians, batch 16 | 10,000 | 99% | 83% | 30 µs |
+
+  - One draw's steady state uses about 2% of the GPU: hundreds of thousands
+    of 1 µs kernels on 3,500 grid cells, with the GPU idle between them more
+    than half the time. The largest items are the iteration loops'
+    convergence checks (reductions with 1% fill, 23% of the GPU time) and
+    copies of the loop variables (80,000 device-to-device copies, 16%):
+    overhead per iteration, not work.
+  - Four draws cost about as much as one.
+  - Under `vmap` every loop runs until its slowest draw has converged
+    (Newton, the EGM and distribution iterations, the Krylov solves of the
+    implicit derivatives). Batch 16 launches 2.7 times as many kernels as
+    batch 4, so its worst draw needs that many more iterations, although
+    both batches span the same parameters; each kernel also takes 2.7 times
+    as long, and the matrix of choice weights in the implicit derivatives
+    becomes a batched float64 matrix product (16% of the time).
+  - The Jacobians fill the GPU at batch 16.
+  - Profiling adds overhead to every launch (batch 1: 1.15 s traced, about
+    0.45 s untraced), so busy shares are understated; comparisons between
+    configurations hold.
+- **Consequence.** On `small`, batch the steady state by about 4 draws and
+  the Jacobians, solve and likelihood as widely as memory allows. `hd` is
+  untested: each draw needs about 600 MB for the expectation vectors alone.
+
 ## Open ideas
 
 - **Tolerances.** The steady state's are four orders of magnitude stricter
@@ -299,3 +357,12 @@ projections are Galerkin, so better conditioned, but at a far larger error.
     aggregate rows it discards.
 - **Parameter paths.** Announced or gradual parameter changes need parameters
   that vary over the path; today they are constant from period 0 on.
+- **Fewer convergence checks in the steady state.** Check the EGM and
+  distribution iterations every k steps instead of every step: it would
+  remove most of the reductions and loop copies that dominate a single
+  draw's steady state on `small`, and make each extra iteration of a batch
+  cheaper. Looser tolerances for estimation would shorten every loop.
+- **Separate batch sizes per stage** in `sequence_space_function`: the steady
+  state in small batches, the rest in large ones.
+- **Gradients for model parameters** (5b.4): through the steady state by
+  implicit differentiation and through the Jacobians by forward mode.

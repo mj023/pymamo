@@ -1,7 +1,9 @@
 """Run every benchmark, each timing in its own process, and print Markdown
 tables (as in benchmarks.md).
 
-    pixi run -e cuda13 benchmarks [--only steady-state|linearization|perfect-foresight]
+    pixi run -e cuda13 benchmarks [--only <part>]
+
+with <part> one of steady-state, linearization, perfect-foresight, estimation.
 """
 
 import argparse
@@ -38,7 +40,8 @@ the limit of its default sketch."""
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--only", choices=["steady-state", "linearization", "perfect-foresight"]
+        "--only",
+        choices=["steady-state", "linearization", "perfect-foresight", "estimation"],
     )
     args = parser.parse_args()
     if args.only in {None, "steady-state"}:
@@ -47,6 +50,8 @@ def main() -> None:
         linearization()
     if args.only in {None, "perfect-foresight"}:
         perfect_foresight()
+    if args.only in {None, "estimation"}:
+        estimation()
 
 
 def steady_state() -> None:
@@ -109,6 +114,21 @@ def perfect_foresight() -> None:
         print(
             f"| {r['size']} | {r['first_call_s']:.2f} s | {r['compiled_s']:.2f} s | "
             f"{r['n_iter']} | {r['ssj_paper_s']} s |"
+        )
+    print(f"\nDevice: {rows[0]['device']}")
+
+
+def estimation() -> None:
+    rows = [
+        _run("estimation.py", "--size", "small", "--batches", str(batch))
+        for batch in (1, 4, 16)
+    ]
+    print("\n| Model | Batch | First call | Compiled, per batch | Per draw |")
+    print("|---|---|---|---|---|")
+    for r in rows:
+        print(
+            f"| {r['size']} | {r['batch']} | {r['first_call_s']:.1f} s | "
+            f"{r['compiled_s']:.2f} s | {r['per_draw_s']:.2f} s |"
         )
     print(f"\nDevice: {rows[0]['device']}")
 

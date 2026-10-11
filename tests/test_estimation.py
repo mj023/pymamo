@@ -124,3 +124,56 @@ def test_likelihood_batches_over_shock_parameters(coarse):
     one_by_one = [likelihood(r, s) for r, s in zip(rhos, sigmas, strict=True)]
     np.testing.assert_allclose(batched, one_by_one, rtol=1e-9)
     assert np.all(np.isfinite(batched))
+
+
+def with_discount_factor(calibration, beta):
+    out = copy.deepcopy(calibration)
+    out["households"]["discount_factor"] = beta
+    return out
+
+
+def test_sequence_space_function_matches_model_methods(coarse):
+    economy, calibration, steady_state, solution = coarse
+    function = economy.sequence_space_function(
+        calibration, steady_state, periods=PERIODS
+    )
+    actual, info = function(calibration)
+    expected = solution.responses
+
+    assert bool(info["converged"])
+    assert bool(info["determinate"])
+    np.testing.assert_allclose(
+        info["steady_state"], steady_state.x[: len(solution.var_names)], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        actual.responses, expected, rtol=0, atol=1e-10 * np.abs(expected).max()
+    )
+
+
+def test_sequence_space_function_batches_over_model_parameters(coarse):
+    economy, calibration, steady_state, _ = coarse
+    function = economy.sequence_space_function(
+        calibration, steady_state, periods=PERIODS
+    )
+    beta = calibration["households"]["discount_factor"]
+    betas = jnp.array([0.998, 1.0, 1.002]) * beta
+
+    @jax.jit
+    @jax.vmap
+    def batched(beta):
+        solution, info = function(with_discount_factor(calibration, beta))
+        return solution.responses[:, :, 0], info
+
+    responses, info = batched(betas)
+
+    assert np.all(info["converged"])
+    for i, b in enumerate(betas):
+        params = with_discount_factor(calibration, float(b))
+        new = economy.steady_state(params, initial_guess={"K": 3.0})
+        expected = pm.solve_sequence_space(
+            economy.sequence_space(params, new, periods=PERIODS)
+        ).responses[:, :, 0]
+        # Both steady states are within tol = 1e-9.
+        np.testing.assert_allclose(
+            responses[i], expected, rtol=0, atol=1e-7 * np.abs(expected).max()
+        )
