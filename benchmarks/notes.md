@@ -304,10 +304,11 @@ projections are Galerkin, so better conditioned, but at a far larger error.
 
   - One draw's steady state uses about 2% of the GPU: hundreds of thousands
     of 1 µs kernels on 3,500 grid cells, with the GPU idle between them more
-    than half the time. The largest items are the iteration loops'
-    convergence checks (reductions with 1% fill, 23% of the GPU time) and
-    copies of the loop variables (80,000 device-to-device copies, 16%):
-    overhead per iteration, not work.
+    than half the time. The largest items are reductions with 1% fill (23%
+    of the GPU time) and device-to-device copies of loop variables (80,000,
+    16%). They come from all the solver's loops: the EGM and distribution
+    iterations, and above all the Krylov solves of the distribution and of
+    the implicit derivatives (see the next section).
   - Four draws cost about as much as one.
   - Under `vmap` every loop runs until its slowest draw has converged
     (Newton, the EGM and distribution iterations, the Krylov solves of the
@@ -320,6 +321,22 @@ projections are Galerkin, so better conditioned, but at a far larger error.
   - Profiling adds overhead to every launch (batch 1: 1.15 s traced, about
     0.45 s untraced), so busy shares are understated; comparisons between
     configurations hold.
+- **Checking convergence every 10 steps** (tried, dropped). The steps of a
+  pass of the loop unrolled, with one check after the last:
+
+  | `small`, one steady state | Compiled | First call |
+  |---|---|---|
+  | Every step (as is) | 0.48 s | 9.8 s |
+  | Every 10 steps, EGM and distribution | 0.65 s | 11.2 s |
+  | Every 10 steps, EGM only | 0.44 s | 11.1 s |
+
+  On `hd` it changes nothing (7.46 s and 7.36 s). The distribution's forward
+  iteration starts from a Krylov solution within about 1e-13, so it needed
+  one or two steps, and forcing ten costs more than the checks save. For
+  EGM alone the profile shows 27% fewer kernels (343,000 to 250,000) and
+  27% less kernel time, but spread evenly over all kernel types: the loop's
+  own checks and copies were a small part of the cost. 8% faster on `small`
+  was not worth a longer compile.
 - **Consequence.** On `small`, batch the steady state by about 4 draws and
   the Jacobians, solve and likelihood as widely as memory allows. `hd` is
   untested: each draw needs about 600 MB for the expectation vectors alone.
@@ -357,11 +374,12 @@ projections are Galerkin, so better conditioned, but at a far larger error.
     aggregate rows it discards.
 - **Parameter paths.** Announced or gradual parameter changes need parameters
   that vary over the path; today they are constant from period 0 on.
-- **Fewer convergence checks in the steady state.** Check the EGM and
-  distribution iterations every k steps instead of every step: it would
-  remove most of the reductions and loop copies that dominate a single
-  draw's steady state on `small`, and make each extra iteration of a batch
-  cheaper. Looser tolerances for estimation would shorten every loop.
+- **Fewer, larger operations in the steady state on small grids.** A single
+  draw on `small` is hundreds of thousands of tiny kernels from every part of
+  the solver; checking one loop's convergence less often gained 8% (above).
+  A direct sparse solve for the distribution and its derivatives instead of
+  Krylov iterations, or looser tolerances for estimation, would cut the
+  number of sequential steps everywhere.
 - **Separate batch sizes per stage** in `sequence_space_function`: the steady
   state in small batches, the rest in large ones.
 - **Gradients for model parameters** (5b.4): through the steady state by
