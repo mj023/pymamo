@@ -76,6 +76,14 @@ class SequenceSpaceSystem:
 
     shock_names: tuple[str, ...] = dataclasses.field(metadata={"static": True})
 
+    exogenous_rows: tuple[int, ...] | None = dataclasses.field(
+        default=None, metadata={"static": True}
+    )
+    """Per innovation, the row of the law of motion it enters, that of the
+    exogenous state of the same name; None if the innovations are not of this
+    form. With them, `solve_sequence_space` also gives the responses to paths
+    of the exogenous states."""
+
     @property
     def periods(self) -> int:
         return self.jacobian.shape[0]
@@ -96,6 +104,14 @@ class SequenceSpaceSolution:
     announced at period 0 (news if s > 0). With s = 0 these are the impulse
     responses; under certainty equivalence, the response to an innovation at
     s that arrives unannounced is the one at s = 0, shifted by s periods."""
+
+    exogenous_jacobian: Array | None
+    """Shape (T, n, T, n_exo), if the system has `exogenous_rows`: entry
+    [t, k, s, e] is the response of aggregate variable k at period t to the
+    exogenous state of innovation e being one unit higher at period s, with
+    the whole path known at period 0 (SSJ's G). It does not depend on the
+    exogenous states' laws of motion, so other shock processes need no new
+    solve: see `impulse_responses`."""
 
     winding_number: Array
     """Of the determinant of the stacked system's Toeplitz symbol around the
@@ -146,6 +162,32 @@ class SequenceSpaceSolution:
         responses = self.responses[:periods, :, : innovations.shape[0]]
         return jnp.einsum("tkse,se->tk", responses, innovations)
 
+    def impulse_responses(self, impulses: Array) -> Array:
+        """Responses to the innovations for other shock processes.
+
+        Args:
+            impulses: Shape (S, n_exo, n_eps) with S <= T: the deviation of
+                each exogenous state in periods 0 .. S-1 after a unit
+                innovation at period 0, e.g. from `Model.exogenous_impulses`.
+
+        Returns:
+            Shape (T, n, n_eps), as `responses[:, :, 0]` for these processes.
+
+        """
+        if self.exogenous_jacobian is None:
+            raise ValueError(
+                "The system has no exogenous_rows, so the responses to the "
+                "exogenous states are unknown."
+            )
+        impulses = jnp.asarray(impulses)
+        n_exo = self.exogenous_jacobian.shape[-1]
+        if impulses.ndim != 3 or impulses.shape[1] != n_exo:  # noqa: PLR2004
+            raise ValueError(
+                f"impulses must have shape (S, {n_exo}, n_eps), got {impulses.shape}."
+            )
+        jacobian = self.exogenous_jacobian[:, :, : impulses.shape[0]]
+        return jnp.einsum("tkse,sef->tkf", jacobian, impulses)
+
     def _periods(self, periods: int | None) -> int:
         periods = self.periods if periods is None else periods
         if periods > self.periods:
@@ -168,9 +210,14 @@ def solve_sequence_space(
             `solution.determinate` instead.
 
     """
-    responses, winding_number = _solve(system.jacobian, system.shocks)
+    responses, exogenous_jacobian, winding_number = _solve(
+        system.jacobian,
+        system.shocks,
+        exogenous=_exogenous(system),
+    )
     solution = SequenceSpaceSolution(
         responses=responses,
+        exogenous_jacobian=exogenous_jacobian,
         winding_number=winding_number,
         var_names=system.var_names,
         shock_names=system.shock_names,
@@ -188,13 +235,48 @@ def solve_sequence_space(
     return solution
 
 
-@jax.jit
-def _solve(jacobian: Array, shocks: Array) -> tuple[Array, Array]:
+def _exogenous(system: SequenceSpaceSystem) -> tuple | None:
+    """The exogenous states' rows and variables, or None."""
+    if system.exogenous_rows is None:
+        return None
+    return (
+        system.exogenous_rows,
+        tuple(system.var_names.index(name) for name in system.shock_names),
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("exogenous",))
+def _solve(
+    jacobian: Array, shocks: Array, *, exogenous: tuple | None
+) -> tuple[Array, Array | None, Array]:
     periods, n = jacobian.shape[:2]
     impulses = jnp.kron(jnp.eye(periods), shocks)
     stacked = jacobian.reshape(periods * n, periods * n)
     responses = -jnp.linalg.solve(stacked, impulses)
-    return responses.reshape(periods, n, periods, -1), _winding_number(jacobian)
+    responses = responses.reshape(periods, n, periods, -1)
+    exogenous_jacobian = (
+        None if exogenous is None else _exogenous_jacobian(jacobian, *exogenous)
+    )
+    return responses, exogenous_jacobian, _winding_number(jacobian)
+
+
+def _exogenous_jacobian(
+    jacobian: Array, exogenous_rows: tuple[int, ...], exogenous_vars: tuple[int, ...]
+) -> Array:
+    """-H_UU^(-1) H_UZ, the responses of the other variables U to paths of the
+    exogenous states Z from the rows other than the exogenous laws of motion,
+    with the exogenous states themselves on the unit paths."""
+    periods, n = jacobian.shape[:2]
+    n_exo = len(exogenous_vars)
+    rows = [r for r in range(n) if r not in exogenous_rows]
+    others = [k for k in range(n) if k not in exogenous_vars]
+    h = jacobian[:, rows]
+    h_uu = h[:, :, :, others].reshape(periods * len(rows), periods * len(others))
+    h_uz = h[:, :, :, list(exogenous_vars)].reshape(periods * len(rows), -1)
+    g_u = -jnp.linalg.solve(h_uu, h_uz).reshape(periods, len(others), periods, n_exo)
+    unit = jnp.eye(periods)[:, None, :, None] * jnp.eye(n_exo)[None, :, None, :]
+    out = jnp.zeros((periods, n, periods, n_exo))
+    return out.at[:, others].set(g_u).at[:, list(exogenous_vars)].set(unit)
 
 
 _WINDING_POINTS = 4096
@@ -257,12 +339,28 @@ def sequence_space_system(
                 f"Innovations enter the rows of {block!r}; the sequence space "
                 "needs them to enter only the aggregate rows."
             )
+    shocks = aggregate_rows.T
     return SequenceSpaceSystem(
         jacobian=jacobian,
-        shocks=aggregate_rows.T,
+        shocks=shocks,
         var_names=layout.aggregates,
         shock_names=tuple(shock_names),
+        exogenous_rows=_exogenous_rows(shocks, layout.aggregates, shock_names),
     )
+
+
+def _exogenous_rows(
+    shocks: Array, var_names: tuple[str, ...], shock_names: tuple[str, ...]
+) -> tuple[int, ...] | None:
+    """The row each innovation enters, if it enters exactly one and is named
+    after an aggregate variable (the exogenous state it drives)."""
+    rows = []
+    for e, name in enumerate(shock_names):
+        entered = np.flatnonzero(np.asarray(shocks[:, e]) != 0)
+        if name not in var_names or len(entered) != 1:
+            return None
+        rows.append(int(entered[0]))
+    return tuple(rows)
 
 
 def expand_paths(

@@ -392,6 +392,29 @@ class Model:
         layout = self._layout(steady_state)
         return expand_paths(residuals, steady_state.x, len(self.shocks), layout, path)
 
+    def exogenous_impulses(self, params: Params, periods: int) -> Array:
+        """The deviation of each exogenous state after a unit innovation at
+        period 0, from the laws of motion linearized at their means, for
+        `SequenceSpaceSolution.impulse_responses`. Jittable in `params`.
+
+        Returns:
+            Shape (periods, n_exo, n_eps), in the order of `shocks`; each
+            innovation moves only its own state.
+
+        """
+        model_params, _ = self._structure.params.resolve(params)
+        columns = []
+        for name in self.shocks:
+            law = self.laws_of_motion[name]
+            p = law.resolve(model_params.get(name, {}))
+            mean = law.mean(p["rho"], p["mu"])
+            law_of_motion = functools.partial(law.law_of_motion, **p)
+            persistence = jax.grad(law_of_motion, argnums=0)(mean, 0.0)
+            impact = jax.grad(law_of_motion, argnums=1)(mean, 0.0)
+            columns.append(impact * persistence ** jnp.arange(periods))
+        path = jnp.stack(columns, axis=-1)  # (periods, n_exo)
+        return path[:, :, None] * jnp.eye(len(self.shocks))
+
     def perfect_foresight(
         self,
         params: Params,

@@ -6,6 +6,7 @@ import jax
 # precision; float32 would silently degrade every downstream result.
 jax.config.update("jax_enable_x64", True)  # noqa: FBT003
 
+from pymamo import estimation  # noqa: E402
 from pymamo._bayer_luetticke import BayerLuetticke  # noqa: E402
 from pymamo._bpod import BPOD  # noqa: E402
 from pymamo.agent_solvers import EGM, GridSearch, LiquidMargin  # noqa: E402
@@ -82,6 +83,7 @@ __all__ = [
     "SteadyState",
     "SteadyStateError",
     "UnitRootError",
+    "estimation",
     "linearize",
     "solve",
     "solve_cyclic_reduction",
