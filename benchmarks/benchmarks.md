@@ -53,6 +53,7 @@ $ pixi run -e cuda13 python benchmarks/linearization.py --size hd --method seque
 $ pixi run -e cuda13 python benchmarks/accuracy.py --size 200x7
 $ pixi run -e cuda13 python benchmarks/perfect_foresight.py --size hd
 $ pixi run -e cuda13 python benchmarks/estimation.py --size small --batches 1 4 16
+$ pixi run -e cuda13 python benchmarks/likelihood.py --observables 1
 ```
 
 Every timing runs in its own process, so that its first call includes
@@ -263,3 +264,28 @@ after the first.
   converged.
 - `hd` is not measured: each draw needs about 600 MB for the expectation
   vectors.
+
+## Likelihood
+
+**What is timed.** The Gaussian likelihood of 200 periods for 1,000 draws of
+TFP's persistence and standard deviation and the measurement error, batched
+with `vmap` on `small` (the model is solved once): the value, and the value
+with its gradient. Observables: capital, or TFP and capital.
+"Error" is the largest error, against the dense Cholesky factorization, in
+the differences of the log-likelihood across draws.
+
+**Methods.** `dense`: the dense Cholesky factorization, differentiated by JAX
+(`pymamo.estimation.log_likelihood`, as SSJ); `dense-vjp`: the same with the
+gradient written by hand; `schur`: the generalized Schur algorithm for the
+block-Toeplitz covariance; `whittle`: the debiased Whittle approximation.
+
+### Results
+
+| Method | 1 observable | 2 observables | Error |
+|---|---|---|---|
+| dense | 67 / 540 ms | 306 / 3,330 ms | – |
+| dense-vjp | 72 / 411 ms | 332 / 2,300 ms | 6e−14 |
+| schur | 47 / 163 ms | – (gradient out of memory) | 3e−12 |
+| whittle | 6 / 12 ms | – | 2.1 (range of values 4.2) |
+
+Times are value / value with gradient.

@@ -85,6 +85,11 @@ pytest = "*"
 pytest-xdist = "*"
 [tool.pixi.feature.tests.tasks]
 tests = { cmd = "pytest tests", env = { XLA_PYTHON_CLIENT_PREALLOCATE = "false" } }
+[tool.pixi.feature.examples.dependencies]
+pymc = ">=5.26"
+pymc-extras = "*"
+[tool.pixi.feature.examples.pypi-dependencies]
+blackjax = "*"
 [tool.pixi.tasks]
 benchmarks = { cmd = "python benchmarks/run.py", env = { XLA_PYTHON_CLIENT_PREALLOCATE = "false" } }
 [tool.pixi.environments]
@@ -93,6 +98,7 @@ cuda13 = { features = [ "cuda13" ], solve-group = "cuda13" }
 tests-cpu = { features = [ "tests" ], solve-group = "default" }
 tests-cuda12 = { features = [ "tests", "cuda12" ], solve-group = "cuda12" }
 tests-cuda13 = { features = [ "tests", "cuda13" ], solve-group = "cuda13" }
+examples = { features = [ "examples", "cuda13" ] }
 
 [tool.ruff]
 target-version = "py314"
@@ -128,6 +134,12 @@ per-file-ignores."benchmarks/*" = [
   "S603",    # subprocess call
   "T201",    # print
 ]
+per-file-ignores."examples/*" = [
+  "ANN",     # Annotations
+  "D",       # Docstrings
+  "INP001",  # Implicit namespace package
+  "T201",    # print
+]
 per-file-ignores."tests/*" = [
   "ANN",     # Annotations
   "D",       # Docstrings
@@ -135,7 +147,7 @@ per-file-ignores."tests/*" = [
   "PLR2004", # Magic values in comparison
   "S101",    # Use of assert
 ]
-isort.known-first-party = [ "linearization", "models", "pymamo", "tests" ]
+isort.known-first-party = [ "krusell_smith", "linearization", "models", "pymamo", "tests" ]
 pydocstyle.convention = "google"
 
 [tool.pytest]

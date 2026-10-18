@@ -52,6 +52,20 @@ paths = basis.expand(pymamo.solve(system).impulse_response("Z", 40))  # on the g
 errors of the order of its `tol`; `pymamo.BayerLuetticke()` is the method of Bayer and
 Luetticke (2020), with a fixed copula.
 
+Alternatively, the agent blocks are eliminated in the sequence space (Auclert,
+Bardóczy, Rognlie and Straub 2021), which leaves a stacked system in the aggregates; it
+also gives nonlinear perfect-foresight paths and the likelihood of aggregate data:
+
+```python
+solution = pymamo.solve_sequence_space(model.sequence_space(params, steady_state))
+solution.impulse_response("Z", 40)
+model.perfect_foresight(params, steady_state, innovations=[[1.0]])  # nonlinear
+```
+
+`examples/estimate_shocks.py` estimates the TFP process of a Krusell-Smith economy: a
+PyMC model, sampled by BlackJAX's sequential Monte Carlo with all particles batched on the
+GPU (`pixi run -e examples python examples/estimate_shocks.py`).
+
 Parameters are nested like in pylcm: `model.get_params_template()` lists each agent
 block's parameters under its name; a value at the top level applies to every block.
 

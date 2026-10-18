@@ -341,6 +341,62 @@ projections are Galerkin, so better conditioned, but at a far larger error.
   the Jacobians, solve and likelihood as widely as memory allows. `hd` is
   untested: each draw needs about 600 MB for the expectation vectors alone.
 
+## Estimation with PyMC
+
+- **The example** (`examples/estimate_shocks.py`) estimates TFP's persistence,
+  its standard deviation and a measurement error from 200 simulated periods of
+  capital on `small`. The model is solved once; the likelihood is a JAX
+  function (exogenous impulses, sequence-space responses, autocovariances,
+  the dense Gaussian likelihood) that enters a PyMC model as a `Potential`
+  through PyTensor's `wrap_jax`.
+- **Samplers tried** (posterior means and standard deviations against a 60^3
+  grid of the posterior, whose edges carry at most 4e-4 of the mass: ρ 0.7655
+  ± 0.0874, σ 0.0093 ± 0.0016, σ_me 0.0127 ± 0.0009):
+
+  | Sampler | Device | Time | ρ |
+  |---|---|---|---|
+  | PyMC `sample_smc`, 4 chains × 2,000 | CPU | 123 s | 0.7654 ± 0.0893 |
+  | pymc-extras `sample_smc_blackjax`, HMC, 1,000 particles | GPU | 455 s | 0.7344 ± 0.1190 (wrong) |
+  | BlackJAX adaptive tempered SMC, random walk, 2,000 particles | GPU | 13.0 s (17.5 s first call) | 0.7639 ± 0.0866 |
+
+  - PyMC's own SMC evaluates the likelihood one particle at a time in a
+    Python loop (0.4–0.6 ms per call on the CPU, 1.4 ms on the GPU), so it
+    cannot batch.
+  - pymc-extras' BlackJAX SMC batches particles, but its HMC mutations need
+    the gradient of the dense likelihood, eight times the cost of its value
+    (below). Its result is also wrong: BlackJAX's tempered SMC reweights the
+    particles after moving them, and `sample_smc_blackjax` returns the final
+    particles without their weights. Both pymc-extras' HMC run and our first
+    random-walk run were about 30% too wide for that reason; resampling by
+    the final weights fixes it.
+  - The example now calls BlackJAX directly on the prior and likelihood that
+    PyMC compiles to JAX: adaptive tempered SMC, random-walk moves with the
+    particles' covariance times 2.38^2 / d, no gradients, as in SSJ's
+    random-walk estimation. About 90 batched likelihood evaluations of 2,000
+    particles at about 130 ms.
+- **The likelihood, batched** (`benchmarks/likelihood.py`, 1,000 draws, value
+  / value with gradient):
+
+  | Method | 1 observable | 2 observables | Error (differences across draws) |
+  |---|---|---|---|
+  | Dense Cholesky (as SSJ; `pymamo.estimation`) | 67 / 540 ms | 306 / 3,330 ms | – |
+  | Dense, gradient written by hand | 72 / 411 ms | 332 / 2,300 ms | 2e-13 |
+  | Generalized Schur algorithm, O(T² n³) | 47 / 163 ms | out of memory with gradient | 3e-12 |
+  | Debiased Whittle, O(T log T) | 6 / 12 ms | – | 2.1 (of a 4.2 range) |
+
+  - The exact Toeplitz recursion is 200 sequential steps of batched n × n
+    linear algebra (cuSOLVER calls on 1 × 1 or 2 × 2 matrices), so it is
+    launch-bound; reverse mode stores its generator at each step, O(T²)
+    memory per draw.
+  - Whittle approximations are fast but wrong for 200 periods of a series as
+    persistent as capital.
+  - Without gradients the dense likelihood is fast enough; the candidates
+    live in the benchmark script, not in the library.
+- **Model parameters** would need a steady state, Jacobians and solve per
+  draw (0.5 s alone, 0.26 s in batches of 4 on `small`): 2,000 particles × 90
+  evaluations is hours. Gradients (5b.4) or fewer particles and stages would
+  be needed.
+
 ## Open ideas
 
 - **Tolerances.** The steady state's are four orders of magnitude stricter
