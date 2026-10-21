@@ -12,13 +12,13 @@ parameters; a loop that does not pass through one of them is an error.
 import dataclasses
 import inspect
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import dags
 import dags.exceptions
 
 from pymamo._agents import AgentKernel
-from pymamo._egm import make_kernel
+from pymamo._kernels import make_kernel
 from pymamo._params import ParamSpec, Template
 from pymamo.processes import RouwenhorstAR1Process
 
@@ -310,3 +310,15 @@ def _aggregate_getter(block: str, name: str) -> Callable:
         return kwargs[block].aggregates[name]
 
     return _with_signature(getter, (block,))
+
+
+def _call(fn: Callable, available: Mapping) -> Any:  # noqa: ANN401
+    args = dags.get_free_arguments(fn)
+    missing = [a for a in args if a not in available]
+    if missing:
+        raise KeyError(f"{getattr(fn, '__name__', fn)!r} needs {missing}.")
+    return fn(**{a: available[a] for a in args})
+
+
+def _prefixed(ns: Mapping) -> dict:
+    return {f"next_{k}": v for k, v in ns.items()}

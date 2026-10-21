@@ -109,7 +109,7 @@ def perfect_foresight_path(
         for block, block_layout in layout.blocks.items():
             agent_paths[f"{block}.{block_layout.backward_name}"] = backward[
                 block
-            ].reshape(periods, *block_layout.shape)
+            ].reshape(periods, *(block_layout.backward_shape or block_layout.shape))
             cells = distribution[block]
             cells = jnp.concatenate([cells, 1 - cells.sum(-1, keepdims=True)], axis=-1)
             agent_paths[f"{block}.next_distribution"] = cells.reshape(

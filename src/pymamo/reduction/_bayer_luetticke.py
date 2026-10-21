@@ -19,7 +19,7 @@ import numpy as np
 from jax import Array
 from jax.scipy.fft import dctn, idct
 
-from pymamo.reduction import (
+from pymamo.reduction._core import (
     BlockReduction,
     Layout,
     Projection,
@@ -72,6 +72,12 @@ class BayerLuetticke:
     """Iterations of the linearized backward step for the responses."""
 
     def __call__(self, problem: ReductionProblem) -> dict[str, BlockReduction]:
+        for block, layout in problem.layout.blocks.items():
+            if len(layout.shape) != 2 or layout.backward_shape is not None:  # noqa: PLR2004
+                raise ValueError(
+                    f"BayerLuetticke reduces blocks with one endogenous state; "
+                    f"{block!r} has states of shape {layout.shape}."
+                )
         responses = (
             {}
             if self.response_tol is None

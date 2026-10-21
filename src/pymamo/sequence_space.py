@@ -2,7 +2,7 @@
 Straub 2021).
 
 The agent blocks are linear systems driven by the aggregate variables (see
-`pymamo._bpod`). Starting from the steady-state distribution, they can be
+`pymamo.reduction._bpod`). Starting from the steady-state distribution, they can be
 eliminated: the aggregate rows dR_t of periods t = 0 .. T-1 are then linear in
 the paths of the aggregate variables dY_s,
 
@@ -44,9 +44,14 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from pymamo._bpod import _distribution_maps, _n_horizons, _observed_rows, _sweep
 from pymamo.exceptions import SolverError
 from pymamo.reduction import BlockStructureError, Layout, Residuals, as_partial
+from pymamo.reduction._bpod import (
+    _distribution_maps,
+    _n_horizons,
+    _observed_rows,
+    _sweep,
+)
 
 
 @jax.tree_util.register_dataclass
@@ -444,7 +449,7 @@ def expand_paths(
     out = {name: path[:, i] for i, name in enumerate(layout.aggregates)}
     for block, block_layout in layout.blocks.items():
         out[f"{block}.{block_layout.backward_name}"] = backward[block].reshape(
-            periods, *block_layout.shape
+            periods, *(block_layout.backward_shape or block_layout.shape)
         )
         cells = distribution[block]
         cells = jnp.concatenate([cells, -cells.sum(-1, keepdims=True)], axis=-1)
@@ -463,7 +468,7 @@ def _agent_paths(
     steady state."""
     n_aggregates = len(layout.aggregates)
     zero = jnp.zeros(n_aggregates)
-    v_zero = {b: jnp.zeros(lay.size) for b, lay in layout.blocks.items()}
+    v_zero = {b: jnp.zeros(lay.backward_size) for b, lay in layout.blocks.items()}
     d_zero = {b: jnp.zeros(lay.size - 1) for b, lay in layout.blocks.items()}
 
     def block_rows(

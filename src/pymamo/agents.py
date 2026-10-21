@@ -12,7 +12,9 @@ from pymamo.agent_solvers import (
     MARGINAL_UTILITY,
     GridSearch,
     LiquidMargin,
+    PortfolioMargin,
     Solver,
+    TwoAssetEGM,
 )
 from pymamo.grids import Grid, IrregSpacedGrid, LinSpacedGrid, LogSpacedGrid
 from pymamo.processes import Process, RouwenhorstAR1Process
@@ -34,11 +36,14 @@ class Agents:
     The discount factor is the parameter `discount_factor`, unless `functions`
     defines a function of that name (e.g. depending on a state).
 
-    Current restrictions: exactly one endogenous state, which has a grid and a
-    transition; any number of exogenous states, which are discretized processes.
-    With `GridSearch` (the default), one or more actions, each with a grid,
-    chosen subject to taste shocks; with `EGM`, one consumption action described
-    by `liquid` and no taste shocks.
+    Current restrictions: any number of exogenous states, which are discretized
+    processes. With `GridSearch` (the default), one endogenous state with a
+    grid and a transition, and one or more actions, each with a grid, chosen
+    subject to taste shocks; with `EGM`, the same endogenous state and one
+    consumption action described by `liquid`, without taste shocks; with
+    `TwoAssetEGM`, two endogenous states (a liquid and an illiquid asset), one
+    consumption action described by `portfolio`, no transitions (the choices
+    are the next states) and no taste shocks.
 
     """
 
@@ -72,6 +77,9 @@ class Agents:
     liquid: LiquidMargin | None = None
     """Roles of the consumption-savings margin; required by EGM."""
 
+    portfolio: PortfolioMargin | None = None
+    """Roles of the two assets' margins; required by TwoAssetEGM."""
+
     solver: Solver = dataclasses.field(default_factory=GridSearch)
 
     def __post_init__(self) -> None:
@@ -90,7 +98,11 @@ class Agents:
 
     @property
     def endogenous_state(self) -> str:
-        return next(n for n, s in self.states.items() if isinstance(s, _GRID_TYPES))
+        return self.endogenous_states[0]
+
+    @property
+    def endogenous_states(self) -> tuple[str, ...]:
+        return tuple(n for n, s in self.states.items() if isinstance(s, _GRID_TYPES))
 
     @property
     def exogenous_states(self) -> tuple[str, ...]:
@@ -101,6 +113,8 @@ def _validate(agents: Agents) -> None:
     errors = _structure_errors(agents) + _name_errors(agents)
     if isinstance(agents.solver, EGM):
         errors += _egm_errors(agents)
+    elif isinstance(agents.solver, TwoAssetEGM):
+        errors += _two_asset_errors(agents)
     else:
         errors += _grid_search_errors(agents)
     if errors:
@@ -122,7 +136,18 @@ def _structure_errors(agents: Agents) -> list[str]:
         for n, s in agents.states.items()
         if isinstance(s, _PROCESS_TYPES) and s.n_points is None
     ]
-    if len(grids) != 1:
+    if isinstance(agents.solver, TwoAssetEGM):
+        if len(grids) != 2:  # noqa: PLR2004
+            errors.append(
+                f"TwoAssetEGM needs two endogenous states (with grids), got {grids}."
+            )
+        if agents.state_transitions:
+            errors.append(
+                "With TwoAssetEGM the choices are the next states, so "
+                "state_transitions must be empty; got "
+                f"{sorted(agents.state_transitions)}."
+            )
+    elif len(grids) != 1:
         errors.append(
             f"Exactly one endogenous state (with a grid) is supported, got {grids}."
         )
@@ -146,6 +171,9 @@ def _name_errors(agents: Agents) -> list[str]:
             names.setdefault(name, []).append(kind)
     for state in agents.state_transitions:
         names.setdefault(f"next_{state}", []).append("state_transitions")
+    if isinstance(agents.solver, TwoAssetEGM):
+        for state in agents.endogenous_states:
+            names.setdefault(f"next_{state}", []).append("choices")
     names.setdefault("distribution", []).append("reserved")
     clashes = {n: k for n, k in names.items() if len(k) > 1}
     return [f"Names are defined more than once: {clashes}."] if clashes else []
@@ -248,6 +276,75 @@ def _egm_dependency_errors(agents: Agents, liquid: LiquidMargin) -> list[str]:
                 f"{INVERSE_MARGINAL_UTILITY!r} may depend on exogenous states and "
                 "parameters only, besides the marginal utility."
             )
+    return errors
+
+
+def _two_asset_errors(agents: Agents) -> list[str]:
+    portfolio = agents.portfolio
+    if portfolio is None:
+        return ["TwoAssetEGM needs portfolio=pm.PortfolioMargin(...)."]
+    errors = []
+    if agents.taste_shocks is not None:
+        errors.append("TwoAssetEGM does not support taste shocks.")
+    if agents.constraints:
+        errors.append(
+            "TwoAssetEGM does not support constraints; the lowest grid points are "
+            "the borrowing limits."
+        )
+    if set(agents.actions) != {portfolio.action}:
+        errors.append(
+            f"TwoAssetEGM needs exactly one action, {portfolio.action!r}; got "
+            f"{sorted(agents.actions)}."
+        )
+    states = (portfolio.liquid, portfolio.illiquid)
+    if set(states) != set(agents.endogenous_states):
+        errors.append(
+            f"portfolio names the assets {states}, but the endogenous states are "
+            f"{agents.endogenous_states}."
+        )
+    if "discount_factor" in agents.functions:
+        errors.append("TwoAssetEGM does not support a discount_factor function.")
+    missing = [
+        n
+        for n in (portfolio.income, portfolio.adjustment_cost)
+        if n not in agents.functions
+    ]
+    if missing:
+        return [*errors, f"portfolio names functions {missing} that are not defined."]
+    return errors + _two_asset_dependency_errors(agents, portfolio)
+
+
+def _two_asset_dependency_errors(
+    agents: Agents, portfolio: PortfolioMargin
+) -> list[str]:
+    errors = []
+    functions = {
+        k: v for k, v in agents.functions.items() if k != INVERSE_MARGINAL_UTILITY
+    }
+    own = {*agents.endogenous_states, portfolio.action}
+    for target, allowed in ((portfolio.income, set()), ("utility", {portfolio.action})):
+        used = set(
+            dags.get_free_arguments(
+                dags.concatenate_functions(functions, targets=target)
+            )
+        )
+        if used & (own - allowed):
+            errors.append(
+                f"{target!r} may depend on the exogenous states, aggregate variables "
+                f"and parameters only, got {sorted(used & (own - allowed))}."
+            )
+    cost_args = set(dags.get_free_arguments(functions[portfolio.adjustment_cost]))
+    needed = {f"next_{portfolio.illiquid}", portfolio.illiquid}
+    if not needed <= cost_args:
+        errors.append(
+            f"{portfolio.adjustment_cost!r} must take {sorted(needed)}, got "
+            f"{sorted(cost_args)}."
+        )
+    inverse = agents.functions.get(INVERSE_MARGINAL_UTILITY)
+    if inverse is not None and MARGINAL_UTILITY not in dags.get_free_arguments(inverse):
+        errors.append(
+            f"{INVERSE_MARGINAL_UTILITY!r} needs the argument {MARGINAL_UTILITY!r}."
+        )
     return errors
 
 

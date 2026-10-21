@@ -27,22 +27,20 @@ their beginning-of-next-period values. See `Model.residual_function`.
 
 import dataclasses
 import functools
-from collections.abc import Callable, Mapping
+import math
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import Any
 
-import dags
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import Array
 
-from pymamo._agents import AgentGrid, AgentKernel, AgentPeriod
-from pymamo._egm import EGMGrid
+from pymamo._agents import AgentGrid, AgentKernel
 from pymamo._params import Params
-from pymamo._structure import AGENT_INPUTS, analyze, period_graph
+from pymamo._structure import AGENT_INPUTS, _call, analyze, period_graph
 from pymamo.agents import Agents
-from pymamo.exceptions import PymamoError, SolverError
+from pymamo.exceptions import SolverError
 from pymamo.linear_system import LinearSystem
 from pymamo.linearize import linearize
 from pymamo.perfect_foresight import PerfectForesightPath, perfect_foresight_path
@@ -64,54 +62,17 @@ from pymamo.sequence_space import (
     sequence_space_system,
     solve_sequence_space,
 )
-
-
-class SteadyStateError(PymamoError):
-    """The steady state could not be computed."""
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class AgentSteadyState:
-    backward: Array
-    """The block's backward variable, shape (n_a, n_z): the value function
-    (grid search) or the marginal value of the endogenous state (EGM)."""
-
-    distribution: Array
-    """Distribution over agent states, shape (n_a, n_z)."""
-
-    choices: dict[str, Array]
-    """Agent variables: per (state, choice) for grid search, shape
-    (n_a, n_z, n_choices); at the optimal choice for EGM, shape (n_a, n_z)."""
-
-    choice_probabilities: Array | None
-    """Shape (n_a, n_z, n_choices); None for EGM."""
-
-    grid: AgentGrid | EGMGrid
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class SteadyState:
-    values: dict[str, Array]
-    """States, unknowns, function outputs and agent aggregates."""
-
-    agents: dict[str, AgentSteadyState]
-
-    x: Array
-    """The steady state as the variable vector of the `LinearSystem`."""
-
-    n_iter: Array
-    """Newton steps on the aggregates that the solve took."""
-
-
-class _AgentOutcome(NamedTuple):
-    period: AgentPeriod
-    aggregates: dict[str, Array]
-    backward: Array | None = None
-    distribution: Array | None = None
-    vfi_converged: Array | None = None
-    distribution_converged: Array | None = None
+from pymamo.steady_state._newton import fail_if_not_steady_state, solve_steady_state
+from pymamo.steady_state._reduced import (
+    SteadyStateBasis,
+    reduced_steady_state,
+    steady_state_basis,
+)
+from pymamo.steady_state._types import (
+    AgentOutcome,
+    AgentSteadyState,
+    SteadyState,
+)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -141,7 +102,17 @@ class Model:
         object.__setattr__(self, "unknowns", tuple(self.unknowns))
         object.__setattr__(self, "_structure", analyze(self))
         object.__setattr__(
-            self, "_steady_state_solver", jax.jit(self._solve_steady_state)
+            self,
+            "_steady_state_solver",
+            jax.jit(functools.partial(solve_steady_state, self)),
+        )
+        object.__setattr__(
+            self,
+            "_reduced_solver",
+            jax.jit(
+                functools.partial(reduced_steady_state, self),
+                static_argnames=("steps", "polish"),
+            ),
         )
         object.__setattr__(self, "_residuals", self._make_residuals())
 
@@ -171,9 +142,18 @@ class Model:
         vfi_tol: float = 1e-12,
         distribution_tol: float = 1e-14,
         max_iter: int = 50,
+        basis: SteadyStateBasis | None = None,
+        steps: int = 8,
+        polish: int = 0,
     ) -> SteadyState:
         """Solve for the steady state by root-finding over the endogenous states
         and the unknowns; exogenous states are at their unconditional mean.
+
+        With a `basis` (from `steady_state_basis`), the agent blocks are solved
+        in their reduced coordinates instead, together with the aggregates, by
+        `steps` Gauss-Newton steps from the basis' starting point;
+        `initial_guess`, `vfi_tol`, `distribution_tol` and `max_iter` are then
+        not used, and `tol` only checks the aggregate residuals.
 
         For each guess, every agent block solves its problem (Newton's method on
         the Bellman equation) and its stationary distribution (forward
@@ -193,9 +173,21 @@ class Model:
                 marginal value relative to 1 + its size for EGM.
             distribution_tol: Convergence tolerance of the distributions.
             max_iter: Maximum number of Newton steps on the aggregates.
+            basis: A reduced basis of the steady state; see above.
+            steps: Gauss-Newton steps of the reduced solve.
+            polish: Forward iterations of each reduced distribution after the
+                solve, for the Jacobians that use it; the aggregates do not
+                change.
 
         """
         model_params, block_params = self._structure.params.resolve(params)
+        if basis is not None:
+            grids = self._build_grids(block_params)
+            out = self._reduced_solver(
+                basis, model_params, block_params, grids, steps=steps, polish=polish
+            )
+            fail_if_not_steady_state(self, out, tol)
+            return self._steady_state_from(out, grids)
         searched = self._searched
         guess = dict(initial_guess or {})
         unknown = set(guess) - set(searched)
@@ -209,7 +201,7 @@ class Model:
         initial = {
             b: {
                 "V": self._structure.kernels[b].initial_backward(g),
-                "D": jnp.full(g.shape, 1.0 / g.shape[0] / g.shape[1]),
+                "D": jnp.full(g.shape, 1.0 / math.prod(g.shape)),
             }
             for b, g in grids.items()
         }
@@ -224,8 +216,60 @@ class Model:
             distribution_tol=distribution_tol,
             max_iter=max_iter,
         )
-        self._fail_if_not_steady_state(out, tol)
+        fail_if_not_steady_state(self, out, tol)
+        return self._steady_state_from(out, grids)
 
+    def steady_state_basis(
+        self,
+        params_draws: Sequence[Params],
+        steady_state: SteadyState,
+        *,
+        modes: tuple[int, int, int] | Mapping[str, tuple[int, int, int]] = (20, 60, 40),
+        perturbations: int = 4,
+        perturbation_size: float = 0.02,
+        seed: int = 0,
+        tol: float = 1e-9,
+    ) -> SteadyStateBasis:
+        """A reduced basis of the steady state across parameters, for
+        `steady_state(..., basis=...)` and `sequence_space_function(...,
+        basis=...)` (see `pymamo.steady_state`).
+
+        Solves the steady state in full at each training draw (starting from
+        `steady_state`), and each agent block also at its aggregate inputs
+        perturbed `perturbations` times by up to `perturbation_size` (relative),
+        so that the basis covers the Gauss-Newton iterates. From these
+        solutions: per block, the principal directions of its policy, of its
+        distribution and of the adjoints of its aggregates, and a linear
+        regression of the solution on the parameters that vary across the
+        draws, the online starting point. The grids' sizes must not change
+        with the parameters.
+
+        Args:
+            params_draws: Training parameters, e.g. quasi-random draws from the
+                region the estimation will explore.
+            steady_state: A steady state of the model, the starting point of
+                each full solve.
+            modes: Principal directions of the policy, the distribution and the
+                adjoints; per block, or for every block. The distribution
+                needs more than the adjoints.
+            perturbations: Off-equilibrium solves per draw and block.
+            perturbation_size: Their largest relative change of an input.
+            seed: Of the perturbations.
+            tol: As in `steady_state`, for the full solves.
+
+        """
+        return steady_state_basis(
+            self,
+            params_draws,
+            steady_state,
+            modes=modes,
+            perturbations=perturbations,
+            perturbation_size=perturbation_size,
+            seed=seed,
+            tol=tol,
+        )
+
+    def _steady_state_from(self, out: Mapping[str, Any], grids: Mapping) -> SteadyState:
         values = out["values"]
         agents = {
             b: AgentSteadyState(
@@ -375,6 +419,9 @@ class Model:
         vfi_tol: float = 1e-12,
         distribution_tol: float = 1e-14,
         max_iter: int = 50,
+        basis: SteadyStateBasis | None = None,
+        steps: int = 8,
+        polish: int = 0,
     ) -> Callable[[Params], tuple[SequenceSpaceSolution, dict[str, Array]]]:
         """A pure function from the parameters to the solution in the sequence
         space, for estimation: it can be compiled, batched over parameter
@@ -405,6 +452,9 @@ class Model:
                 point of every steady-state solve.
             periods: T.
             tol, vfi_tol, distribution_tol, max_iter: As in `steady_state`.
+            basis, steps, polish: Solve each steady state from this reduced
+                basis (`steady_state_basis`) instead of in full, as in
+                `steady_state`.
 
         """
         residuals = self.residual_function(params, steady_state)
@@ -422,17 +472,22 @@ class Model:
         def solve(params: Params) -> tuple[SequenceSpaceSolution, dict[str, Array]]:
             model_params, block_params = self._structure.params.resolve(params)
             grids = self._build_grids(block_params)
-            out = self._steady_state_solver(
-                start,
-                model_params,
-                block_params,
-                grids,
-                initial,
-                tol=tol,
-                vfi_tol=vfi_tol,
-                distribution_tol=distribution_tol,
-                max_iter=max_iter,
-            )
+            if basis is None:
+                out = self._steady_state_solver(
+                    start,
+                    model_params,
+                    block_params,
+                    grids,
+                    initial,
+                    tol=tol,
+                    vfi_tol=vfi_tol,
+                    distribution_tol=distribution_tol,
+                    max_iter=max_iter,
+                )
+            else:
+                out = self._reduced_solver(
+                    basis, model_params, block_params, grids, steps=steps, polish=polish
+                )
             x = self._steady_state_vector(out)
             system = build_sequence_space_system(
                 jax.tree_util.Partial(
@@ -621,6 +676,9 @@ class Model:
                 block: BlockLayout(
                     backward_name=structure.kernels[block].backward_name,
                     shape=tuple(agents.grid.shape),
+                    backward_shape=_backward_shape(
+                        structure.kernels[block], agents.grid
+                    ),
                 )
                 for block, agents in steady_state.agents.items()
             },
@@ -736,14 +794,14 @@ class Model:
             offset = n_s
             for block in self.agents:  # dicts passed through jit come back sorted
                 grid = grids[block]
-                n_a, n_z = grid.shape
-                N = n_a * n_z
-                V[block] = x[offset : offset + N].reshape(n_a, n_z)
-                D_reduced = x[offset + N : offset + 2 * N - 1]
+                backward_shape = self._structure.kernels[block].backward_shape(grid)
+                n_v, n_d = math.prod(backward_shape), math.prod(grid.shape)
+                V[block] = x[offset : offset + n_v].reshape(backward_shape)
+                D_reduced = x[offset + n_v : offset + n_v + n_d - 1]
                 D[block] = jnp.append(D_reduced, 1.0 - D_reduced.sum()).reshape(
-                    n_a, n_z
+                    grid.shape
                 )
-                offset += 2 * N - 1
+                offset += n_v + n_d - 1
             return stored, V, D
 
         return unpack
@@ -754,156 +812,11 @@ class Model:
         given: Mapping[str, Array],
         model_params: Mapping,
         agent_inputs: Mapping,
-    ) -> tuple[dict, dict[str, _AgentOutcome]]:
+    ) -> tuple[dict, dict[str, AgentOutcome]]:
         available = {**model_params, **given, AGENT_INPUTS: agent_inputs}
         out = _call(graph, available)
         outcomes = {b: out.pop(b) for b in self.agents}
         return dict(given) | out, outcomes
-
-    def _solve_steady_state(
-        self,
-        x0: Array,
-        model_params: Mapping,
-        block_params: Mapping,
-        grids: Mapping[str, AgentGrid],
-        initial: Mapping[str, Mapping[str, Array]],
-        *,
-        tol: Array,
-        vfi_tol: Array,
-        distribution_tol: Array,
-        max_iter: Array,
-    ) -> dict[str, Any]:
-        """Newton's method on the aggregate residuals, inside one jit.
-
-        Each trial point computes the residuals and their Jacobian together
-        (forward-mode differentiation through the agents' solutions), so an
-        accepted step needs no further evaluation. The same pass gives the
-        derivatives of the agents' backward variables and distributions with
-        respect to the unknowns; each trial point starts its agents' solves from
-        their first-order prediction, so that the starting error is quadratic in
-        the step rather than linear.
-        """
-
-        def evaluate(x: Array, warm: Mapping) -> tuple[Array, dict]:
-            def residuals(x: Array) -> tuple[tuple[Array, dict], dict]:
-                out = self._steady_state_evaluation(
-                    x,
-                    model_params,
-                    block_params,
-                    grids,
-                    warm,
-                    vfi_tol=vfi_tol,
-                    distribution_tol=distribution_tol,
-                )
-                return (out["residuals"], {"V": out["V"], "D": out["D"]}), out
-
-            if x.shape[0] == 0:
-                return jnp.zeros((0, 0)), residuals(x)[1]
-            (J, sensitivities), out = jax.jacfwd(residuals, has_aux=True)(x)
-            return J, out | {"sensitivities": sensitivities}
-
-        def warm_start(out: Mapping, dx: Array) -> dict:
-            """First-order prediction of the agents' solutions after a step dx."""
-            sensitivities = out["sensitivities"]
-            return {
-                b: {
-                    name: out[name][b] + sensitivities[name][b] @ dx
-                    for name in ("V", "D")
-                }
-                for b in self.agents
-            }
-
-        if x0.shape[0] == 0:
-            return evaluate(x0, initial)[1] | {"n_iter": jnp.asarray(0)}
-        out, n_iter = _newton(
-            evaluate, x0, initial, warm_start=warm_start, tol=tol, max_iter=max_iter
-        )
-        return out | {"n_iter": n_iter}
-
-    def _steady_state_evaluation(
-        self,
-        searched_values: Array,
-        model_params: Mapping,
-        block_params: Mapping,
-        grids: Mapping[str, AgentGrid],
-        initial: Mapping[str, Mapping[str, Array]],
-        *,
-        vfi_tol: float,
-        distribution_tol: float,
-    ) -> dict[str, Any]:
-        structure = self._structure
-        given = dict(zip(self._searched, searched_values, strict=True))
-        for name in structure.exogenous_states:
-            process = self.laws_of_motion[name]
-            resolved = process.resolve(model_params.get(name, {}))
-            given[name] = process.mean(resolved["rho"], resolved["mu"])
-        agent_inputs = {
-            b: {
-                "V_init": initial[b]["V"],
-                "D_init": initial[b]["D"],
-                "params": block_params[b],
-                "grid": grids[b],
-            }
-            for b in self.agents
-        }
-        graph = period_graph(
-            self,
-            structure,
-            functools.partial(
-                _steady_state_node, vfi_tol=vfi_tol, distribution_tol=distribution_tol
-            ),
-        )
-        ns, outcomes = self._evaluate_period(graph, given, model_params, agent_inputs)
-        residuals = [
-            ns[name] - _call(self.laws_of_motion[name], ns | model_params)
-            for name in structure.endogenous_states
-        ] + [
-            _call(fn, ns | _prefixed(ns) | model_params)
-            for fn in self.equilibrium_conditions.values()
-        ]
-        return {
-            "residuals": jnp.asarray(residuals, dtype=searched_values.dtype).reshape(
-                -1
-            ),
-            "values": ns,
-            "V": {b: o.backward for b, o in outcomes.items()},
-            "choices": {b: o.period.choices for b, o in outcomes.items()},
-            "D": {b: o.distribution for b, o in outcomes.items()},
-            "probabilities": {b: o.period.probabilities for b, o in outcomes.items()},
-            "vfi_converged": {b: o.vfi_converged for b, o in outcomes.items()},
-            "distribution_converged": {
-                b: o.distribution_converged for b, o in outcomes.items()
-            },
-        }
-
-    def _fail_if_not_steady_state(self, out: Mapping, tol: float) -> None:
-        problems = []
-        for block in self.agents:
-            if not bool(jnp.all(jnp.isfinite(out["V"][block]))):
-                problems.append(
-                    f"the backward variable of {block!r} is not finite: some states "
-                    "have no feasible choice (check the constraints and the action "
-                    "grids)"
-                )
-            if not bool(out["vfi_converged"][block]):
-                problems.append(f"the backward solve of {block!r} did not converge")
-            if not bool(out["distribution_converged"][block]):
-                problems.append(f"the distribution of {block!r} did not converge")
-        residuals = np.asarray(out["residuals"])
-        if not np.all(np.abs(residuals) <= tol):
-            names = [*self._structure.endogenous_states, *self.equilibrium_conditions]
-            detail = ", ".join(
-                f"{n}={r:.2e}" for n, r in zip(names, residuals, strict=True)
-            )
-            problems.append(
-                f"aggregate residuals exceed tol={tol:g} after {int(out['n_iter'])} "
-                f"Newton steps: {detail}"
-            )
-        if problems:
-            raise SteadyStateError(
-                "Steady state not found: " + "; ".join(problems) + ". Try a "
-                "different initial_guess."
-            )
 
 
 # ----------------------------------------------------------------------------------
@@ -911,110 +824,17 @@ class Model:
 # ----------------------------------------------------------------------------------
 
 
-def _period_node(block: str, kernel: AgentKernel) -> Callable[..., _AgentOutcome]:
+def _period_node(block: str, kernel: AgentKernel) -> Callable[..., AgentOutcome]:
     """One period of the block, given next period's value function and the
     distribution at the beginning of the period."""
 
-    def node(**kwargs: Any) -> _AgentOutcome:  # noqa: ANN401
+    def node(**kwargs: Any) -> AgentOutcome:  # noqa: ANN401
         inputs = kwargs.pop(AGENT_INPUTS)[block]
         external = {**inputs["params"], **kwargs}
         period = kernel.period(inputs["grid"], external, inputs["V_next"])
-        return _AgentOutcome(period, kernel.aggregates(period, inputs["D"], external))
+        return AgentOutcome(period, kernel.aggregates(period, inputs["D"], external))
 
     return node
-
-
-def _steady_state_node(
-    block: str, kernel: AgentKernel, *, vfi_tol: float, distribution_tol: float
-) -> Callable[..., _AgentOutcome]:
-    """The block's stationary solution and distribution at constant prices."""
-
-    def node(**kwargs: Any) -> _AgentOutcome:  # noqa: ANN401
-        inputs = kwargs.pop(AGENT_INPUTS)[block]
-        external = {**inputs["params"], **kwargs}
-        grid = inputs["grid"]
-        V, vfi_converged = kernel.solve_backward(
-            grid, external, inputs["V_init"], tol=vfi_tol
-        )
-        period = kernel.period(grid, external, V)
-        D, distribution_converged = kernel.stationary_distribution(
-            grid,
-            period,
-            inputs["D_init"],
-            tol=distribution_tol,
-            max_iter=1_000_000,
-        )
-        return _AgentOutcome(
-            period,
-            kernel.aggregates(period, D, external),
-            backward=V,
-            distribution=D,
-            vfi_converged=vfi_converged,
-            distribution_converged=distribution_converged,
-        )
-
-    return node
-
-
-# ----------------------------------------------------------------------------------
-# Newton's method on the aggregates
-# ----------------------------------------------------------------------------------
-
-
-def _newton(
-    evaluate: Callable[[Array, Any], tuple[Array, dict]],
-    x0: Array,
-    initial: Any,  # noqa: ANN401
-    *,
-    warm_start: Callable[[dict, Array], Any],
-    tol: Array,
-    max_iter: Array,
-) -> tuple[dict, Array]:
-    """Newton's method with a backtracking line search on the sum of squares.
-
-    `evaluate(x, warm)` returns the Jacobian of the residuals and a dict holding
-    them under "residuals"; `warm_start(out, dx)` gives `warm` for evaluating at
-    a step dx from the point that produced `out`. Returns the last accepted
-    evaluation and the number of steps.
-    """
-
-    def sum_of_squares(out: Mapping) -> Array:
-        return jnp.sum(out["residuals"] ** 2)
-
-    def not_done(state: tuple) -> Array:
-        _, _, out, it = state
-        error = jnp.max(jnp.abs(out["residuals"]))
-        return (error > tol) & (it < max_iter) & ~jnp.isnan(error)
-
-    def newton_step(state: tuple) -> tuple:
-        x, J, out, it = state
-        step = -jnp.linalg.solve(J, out["residuals"])
-        current = sum_of_squares(out)
-
-        def trial(scale: Array) -> tuple:
-            dx = scale * step
-            return scale, *evaluate(x + dx, warm_start(out, dx))
-
-        def reject(search: tuple) -> Array:
-            scale, _, out_new, k = search
-            new = sum_of_squares(out_new)
-            sufficient = new <= (1 - 1e-4 * scale) * current
-            return ~(sufficient & jnp.isfinite(new)) & (k < 20)  # noqa: PLR2004
-
-        def halve(search: tuple) -> tuple:
-            scale, _, _, k = search
-            return (*trial(scale / 2), k + 1)
-
-        scale, J_new, out_new, _ = jax.lax.while_loop(
-            reject, halve, (*trial(jnp.asarray(1.0)), jnp.asarray(0))
-        )
-        return x + scale * step, J_new, out_new, it + 1
-
-    J0, out0 = evaluate(x0, initial)
-    _, _, out, n_iter = jax.lax.while_loop(
-        not_done, newton_step, (x0, J0, out0, jnp.asarray(0))
-    )
-    return out, n_iter
 
 
 # ----------------------------------------------------------------------------------
@@ -1022,13 +842,8 @@ def _newton(
 # ----------------------------------------------------------------------------------
 
 
-def _call(fn: Callable, available: Mapping) -> Any:  # noqa: ANN401
-    args = dags.get_free_arguments(fn)
-    missing = [a for a in args if a not in available]
-    if missing:
-        raise KeyError(f"{getattr(fn, '__name__', fn)!r} needs {missing}.")
-    return fn(**{a: available[a] for a in args})
-
-
-def _prefixed(ns: Mapping) -> dict:
-    return {f"next_{k}": v for k, v in ns.items()}
+def _backward_shape(kernel: AgentKernel, grid: AgentGrid) -> tuple[int, ...] | None:
+    """The block's backward shape for its `BlockLayout`: None if it is the
+    grid's."""
+    shape = tuple(kernel.backward_shape(grid))
+    return None if shape == tuple(grid.shape) else shape

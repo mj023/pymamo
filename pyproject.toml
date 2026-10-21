@@ -140,6 +140,9 @@ per-file-ignores."examples/*" = [
   "INP001",  # Implicit namespace package
   "T201",    # print
 ]
+per-file-ignores."src/pymamo/steady_state/*" = [
+  "SLF001",  # Solvers are functions of the model and use its internals
+]
 per-file-ignores."tests/*" = [
   "ANN",     # Annotations
   "D",       # Docstrings

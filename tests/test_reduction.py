@@ -6,8 +6,8 @@ import pytest
 from krusell_smith_model import build_egm_model, ssj_params
 
 import pymamo as pm
-from pymamo._bayer_luetticke import _fixed_copula
 from pymamo.reduction import BlockStructureError, check_block_structure
+from pymamo.reduction._bayer_luetticke import _fixed_copula
 
 N_ASSETS, N_INCOME = 50, 3
 

@@ -38,7 +38,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from pymamo.reduction import (
+from pymamo.reduction._core import (
     BlockReduction,
     Layout,
     Projection,
@@ -150,7 +150,7 @@ def _impulse_bases(
     )
     sketches = sweep(
         {
-            b: (jnp.zeros((lay.size, size)), jnp.zeros((lay.size - 1, size)))
+            b: (jnp.zeros((lay.backward_size, size)), jnp.zeros((lay.size - 1, size)))
             for b, lay in layout.blocks.items()
         },
         (weights, omegas),
@@ -297,7 +297,7 @@ def _sweep(
         return aggregate_rows, {b: (-rv, -rd) for b, (rv, rd) in block_rows.items()}
 
     zero = jnp.zeros(n_aggregates)
-    v_zero = {b: jnp.zeros(lay.size) for b, lay in layout.blocks.items()}
+    v_zero = {b: jnp.zeros(lay.backward_size) for b, lay in layout.blocks.items()}
     _, step = jax.linearize(responses, zero, zero, zero, v_zero)
 
     def one(unit: Array, h: Array, v_next: dict) -> tuple:
@@ -323,7 +323,8 @@ def _sweep(
         return (accumulate(acc, start, rows, v, w, data), v_next), None
 
     v_start = {
-        b: jnp.zeros((n_aggregates, lay.size)) for b, lay in layout.blocks.items()
+        b: jnp.zeros((n_aggregates, lay.backward_size))
+        for b, lay in layout.blocks.items()
     }
     starts = jnp.arange(0, _n_horizons(horizon), chunk)
     (acc, _), _ = jax.lax.scan(chunk_step, (init, v_start), starts)

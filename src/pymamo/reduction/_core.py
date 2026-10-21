@@ -1,28 +1,9 @@
-"""Reduced coordinates for the agent blocks of a model, applied before
-linearization.
-
-Each agent block contributes one variable per grid point for its backward
-variable and for its distribution, so the full `LinearSystem` of a model with
-fine grids is too large to solve. A `ReducedBasis` replaces each of these by a
-few coefficients xi,
-
-    x = x_ss + basis @ xi,
-
-and the variable's residual rows r by their projection test.T @ r. Aggregate
-variables and rows are unchanged. The reduction applies to the nonlinear
-residual function, so linearizing it differentiates only in the directions of
-the bases and the full Jacobians are never formed:
-
-    basis = model.reduce(params, steady_state, method)
-    system = model.linearize(params, steady_state, basis=basis)
-    paths = basis.expand(pymamo.solve(system).impulse_response("Z", 40))
-
-A reduction method is any callable that maps a `ReductionProblem` to a
-`BlockReduction` per agent block; bases can also be built directly.
-
-"""
+"""The variable layout, reduced bases and the block-structure check; see
+`pymamo.reduction`."""
 
 import dataclasses
+import itertools
+import math
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Protocol
 
@@ -34,7 +15,7 @@ from jax import Array
 from pymamo.exceptions import PymamoError
 
 if TYPE_CHECKING:
-    from pymamo.model import AgentSteadyState
+    from pymamo.steady_state import AgentSteadyState
 
 Residuals = Callable[[Array, Array, Array, Array], Array]
 """F(x_lag, x, x_lead, eps), see `Model.residual_function`."""
@@ -105,14 +86,28 @@ class BlockReduction:
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BlockLayout:
     backward_name: str
-    """`Va` for EGM, `V` for grid search."""
+    """`Va` for EGM, `V` for grid search, `marginal_values` for two assets."""
 
-    shape: tuple[int, int]
-    """The block's grid, (n_a, n_z)."""
+    shape: tuple[int, ...]
+    """The block's grid of states, e.g. (n_a, n_z): the distribution's shape."""
+
+    backward_shape: tuple[int, ...] | None = None
+    """The backward variable's shape, if it is not `shape` (two assets: their
+    two marginal values, (2, *shape))."""
 
     @property
     def size(self) -> int:
-        return self.shape[0] * self.shape[1]
+        """Cells of the distribution."""
+        return math.prod(self.shape)
+
+    @property
+    def backward_size(self) -> int:
+        return math.prod(self.backward_shape or self.shape)
+
+
+def _cells(shape: tuple[int, ...]) -> list[str]:
+    """Indices of the cells of an array of this shape, in C order, as "i,j,..."."""
+    return [",".join(map(str, c)) for c in itertools.product(*map(range, shape))]
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -129,16 +124,21 @@ class Layout:
 
     @property
     def n(self) -> int:
-        return len(self.aggregates) + sum(2 * b.size - 1 for b in self.blocks.values())
+        return len(self.aggregates) + sum(
+            b.backward_size + b.size - 1 for b in self.blocks.values()
+        )
 
     @property
     def var_names(self) -> tuple[str, ...]:
         names = list(self.aggregates)
         for block, layout in self.blocks.items():
-            n_a, n_z = layout.shape
-            cells = [f"{i},{j}" for i in range(n_a) for j in range(n_z)]
-            names += [f"{block}.{layout.backward_name}[{c}]" for c in cells]
-            names += [f"{block}.next_distribution[{c}]" for c in cells[:-1]]
+            names += [
+                f"{block}.{layout.backward_name}[{c}]"
+                for c in _cells(layout.backward_shape or layout.shape)
+            ]
+            names += [
+                f"{block}.next_distribution[{c}]" for c in _cells(layout.shape)[:-1]
+            ]
         return tuple(names)
 
     def split(self, x: Array) -> tuple[Array, dict[str, tuple[Array, Array]]]:
@@ -147,7 +147,7 @@ class Layout:
         return _split(
             x,
             len(self.aggregates),
-            {b: (lay.size, lay.size - 1) for b, lay in self.blocks.items()},
+            {b: (lay.backward_size, lay.size - 1) for b, lay in self.blocks.items()},
         )
 
     def join(
@@ -161,7 +161,7 @@ class Layout:
         for block, layout in self.blocks.items():
             backward, distribution = blocks.get(block, (None, None))
             parts += [
-                jnp.zeros(layout.size) if backward is None else backward,
+                jnp.zeros(layout.backward_size) if backward is None else backward,
                 jnp.zeros(layout.size - 1) if distribution is None else distribution,
             ]
         return jnp.concatenate(parts)
@@ -192,7 +192,7 @@ class ReducedBasis:
             )
         for block, layout in self.layout.blocks.items():
             for part, size in (
-                ("backward", layout.size),
+                ("backward", layout.backward_size),
                 ("distribution", layout.size - 1),
             ):
                 n = getattr(blocks[block], part).basis.shape[0]
@@ -277,7 +277,7 @@ class ReducedBasis:
             reduction, layout = self.blocks[block], self.layout.blocks[block]
             out[f"{block}.{layout.backward_name}"] = (
                 backward @ reduction.backward.basis.T
-            ).reshape(*batch, *layout.shape)
+            ).reshape(*batch, *(layout.backward_shape or layout.shape))
             cells = distribution @ reduction.distribution.basis.T
             cells = jnp.concatenate([cells, -cells.sum(-1, keepdims=True)], axis=-1)
             out[f"{block}.next_distribution"] = cells.reshape(*batch, *layout.shape)

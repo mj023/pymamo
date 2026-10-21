@@ -397,6 +397,258 @@ projections are Galerkin, so better conditioned, but at a far larger error.
   evaluations is hours. Gradients (5b.4) or fewer particles and stages would
   be needed.
 
+## Estimation: the steady state by a reduced basis (prototype)
+
+A prototype of the reduced-basis method (Maday, Patera and others) for the
+steady state across model parameters: `reduced_basis.py`, on its own copy of
+the `small` economy in JAX (`reduced_basis_model.py`; K = 3.1428571 at SSJ's
+calibration, its fake-news Jacobians match derivatives along the price path
+to 3e-11, and capital's response to TFP matches pymamo's sequence space to
+3e-11). Not in the library.
+
+- **Setup.** θ = (β, income sd, income persistence) in [0.978, 0.986] ×
+  [0.40, 0.60] × [0.950, 0.975]. Offline: full solves at 64 Sobol draws, the
+  household also at K × {0.97, 0.985, 1.015, 1.03} (Gauss–Newton passes there),
+  and the adjoint φ below; 60 s. Errors are the largest over 20 random test
+  draws in the box.
+- **What compresses** (largest error of projecting the test solutions,
+  relative to their largest entry):
+
+  | | 20 vectors | 80 vectors |
+  |---|---|---|
+  | Savings policy s | 4.6e-7 | 6e-8 |
+  | Marginal value Va | 1.0e-4 | 7e-6 |
+  | Distribution D | 2.2e-2 | 5.6e-3 |
+  | Adjoint φ | 6.2e-6 | 5e-7 |
+
+  The distribution has a mass point at the borrowing limit and features that
+  move with θ.
+- **The distribution by its adjoint.** Projections of (F − I) D = 0 on a basis
+  of D err in K by 30% (least squares) and 8.6% (Galerkin): F has eigenvalues
+  near 1, so a small residual allows a large error, as in BPOD's Galerkin
+  projection above. The fix is goal-oriented (dual-weighted residuals):
+  - φ solves φ − F′φ = s − K. It is the sum over horizons of SSJ's
+    expectation vectors less K, and K − s′D̂ = φ′(F D̂ − D̂) for any D̂ of mass
+    one.
+  - Testing with a basis of φ (Φ′(F − I) Ψ g = 0, 1′Ψ g = 1, least-norm g)
+    makes K exact when φ is in span(Φ): 5.9e-7 with 60 and 40 vectors. One
+    product of the transition with the 60 vectors, no iteration.
+  - The distribution basis must be larger than the adjoint's, or the
+    conditions outnumber the coefficients and the solution is garbage without
+    an error (errors of 30–170%); `adjoint_tested` raises.
+  - Only outputs whose adjoints are in the test space come out right: C to
+    4e-6, the mass at the borrowing limit only to 8e-3.
+- **Online solver.** Six Gauss–Newton steps on 20 policy coefficients and
+  log K: the residual s − EGM(s) (one EGM step), and s′D̂ = K. The K row of
+  the Jacobian is one reverse pass through the distribution step; forward
+  mode (21 directions through 60 scatter-adds) took 80–260 ms per draw. A
+  fixed number of steps, so `vmap` does not wait for a slowest draw.
+
+  | Basis (policy, distribution, adjoint) | Error in K | Policy error | ms per draw |
+  |---|---|---|---|
+  | 10, 40, 20 | 5.9e-5 | 8.5e-4 | 2.3 (batch 256) |
+  | 20, 60, 40 (default) | 4.1e-6 | 7.3e-5 | 4.2 (batch 256), 11 alone |
+  | 30, 80, 60 | 2.4e-6 | 3.6e-5 | 6.8 (batch 256) |
+  | 80, 120, 40 | 8.4e-7 | 1.0e-5 | 12.9 (batch 64) |
+
+  Against 0.26–0.47 s for pymamo's steady state. Beyond about 80 policy
+  vectors the policy error stays at 1e-5: 64 draws hold no more.
+- **Jacobians.** At the reduced steady state, by the full fake-news algorithm
+  (the default): 23 ms per draw in batches of 8 (more do not fit in 8 GB),
+  with errors of 7e-4 in the Jacobians and 4.9e-4 in capital's response to
+  TFP, both from the reduced distribution. Where the full algorithm's time
+  goes (batch 8, ms per draw): backward iteration 9.9, distribution changes
+  2.8, expectation vectors 1.0, their product 8.9; total 22.7.
+- **Reduced Jacobians** (`--jacobians reduced`): the backward iteration
+  projected (Galerkin) on a basis of Va's responses to news across the
+  training draws; the expectation vectors stay exact. With the exact steady
+  state:
+
+  | Backward vectors | Jacobian error | Response error | ms per draw (batch 32) |
+  |---|---|---|---|
+  | 20 | 1.2e-2 | 3.6e-3 | 1.9 |
+  | 40 | 3.6e-3 | 1.3e-3 | 2.6 |
+  | 80 | 1.8e-3 | 5.6e-4 | 3.9 |
+  | 160 (option's default) | 7.8e-4 | 1.9e-4 | 7.4 |
+  | 240 | 3.2e-4 | 4.7e-5 | 11.6 |
+
+  Va's responses compress slowly (1.2% with 80 vectors): their largest
+  errors are at low assets a few periods ahead, where the borrowing
+  constraint starts to bind, and that point moves with θ. On `small` they
+  save about 15 ms of a draw that already costs 27, so they are not the
+  default; they may matter on `hd`, where the full algorithm takes 2 s and
+  600 MB per draw.
+- **Reducing the expectation vectors too did not work.**
+  - Tested with distribution changes propagated forward (BPOD's oblique
+    projection, with bases across θ): condition number 6e8, an eigenvalue of
+    1.009, Jacobians wrong by a factor of 60.
+  - Galerkin on their recursion, centred by K (which makes it exact: E_k − K
+    = F′(E_(k−1) − K)): stable, but errors of 2e-3 (J_r) and 8e-3 (J_w) with 40
+    vectors, 1e-3 and 4e-3 with 80. The vectors themselves are right to
+    2e-5; their products with distribution changes, which have zero mass,
+    are small differences that magnify it.
+- **Not done.**
+  - No likelihood or estimation runs on it yet. With full Jacobians a draw
+    would cost about 27 ms instead of 0.3–0.5 s.
+  - Errors are not checked per draw. The full EGM residual and φ′(F D̂ − D̂)
+    cost one pass each and would certify a draw and choose training draws
+    adaptively.
+  - The online steps are still O(N): one EGM step over the grid and the
+    transition applied to the distribution basis. `hd` would need the
+    household step at sampled points (DEIM).
+  - The Jacobians' error from D̂ could be removed the same way as K's: add to
+    the test space the adjoints of the functionals of D that the Jacobians
+    use.
+  - Three parameters, one economy, draws inside the training box only.
+
+## Linearization: fake news for fewer periods, extrapolated (prototype)
+
+The fake-news algorithm runs its backward and forward passes for T = 300
+periods, which on `hd` take 2 s and 600 MB per draw. Every part of the
+fake-news matrix F is a sum of decaying modes: along the horizon s of the
+news, of the powers of the linearized EGM step; along t, of the powers of the
+transition. So T₀ < T periods of both passes can be extrapolated to T, as
+time-dependent DMRG extrapolates correlation functions beyond the times it
+can reach (linear prediction: White and Affleck 2008; Barthel, Schollwöck and
+White 2009). Tested in `reduced_basis_prediction.py` on the economy of
+`reduced_basis_model.py`. Its accuracy is measured on F from the full
+algorithm cut to its T₀ × T₀ block, and its time with T₀ periods computed.
+Not in the library.
+
+- **Extrapolation.** Two sweeps of Hankel DMD (the matrix-pencil form of
+  linear prediction), jitted on the GPU: along s for the T₀ computed rows,
+  then along t for all columns. The fits start at s = 1 (news today comes
+  from another operator) and t = 1 (row 0 is curly_Y). Each sweep:
+  - takes the shift of the delay-embedded sequence (T₀/3 delays, the rows or
+    columns as channels), projected on the p leading singular vectors of
+    the embedding;
+  - continues the newest delay window with that shift, through its
+    eigenvalues, with those of |λ| ≥ 1 set to 0 (none appeared).
+
+  A first version fitted the modes' amplitudes by complex least squares on
+  all computed entries instead. Each fit took 21 ms on this GPU in float64,
+  and the extrapolation took 215 ms at T₀ = 80.
+- **Accuracy** on `small` with the first version, p = 10: the largest error
+  in capital's response to TFP, relative to its peak, at SSJ's calibration
+  and at the corners of the reduced-basis box above.
+
+  | T₀ | SSJ | (0.978, 0.40, 0.950) | (0.986, 0.60, 0.975) |
+  |---|---|---|---|
+  | 40 | 6.9e-5 | 2.8e-6 | 5.8e-5 |
+  | 60 | 1.0e-5 | 6.5e-6 | 2.2e-5 |
+  | 80 | 8.7e-6 | 2.4e-6 | 3.4e-6 |
+  | 120 | 7.3e-7 | 2.8e-7 | 3.1e-7 |
+  | 80, F = 0 beyond it | 6.2e-2 | 5.8e-2 | 6.8e-2 |
+
+  About the same on `100x7`. The reduced Jacobians above, with 160 vectors,
+  err by 1.9e-4.
+- **Where the error is** (first version, SSJ's calibration, T₀ = 80,
+  p = 10). The computed block, t, s < T₀, is exact. Elsewhere the largest
+  error is 7e-5 of J_r's largest entry (5e-5 for J_w). Entries near the
+  diagonal are right to 1e-5 or better; far from it, among entries above
+  1e-3 of the largest, relative errors reach 1.3%.
+- **The order, chosen per draw.** Each sweep extrapolates from all but the
+  last 10 computed periods with p in {5, 10, 15, 20, 30}, and keeps the p
+  that predicts those periods best. On `100x7`, response errors with the
+  chosen orders:
+
+  | T₀ | SSJ | (0.978, 0.40, 0.950) | (0.986, 0.60, 0.975) |
+  |---|---|---|---|
+  | 40 | 1.1e-4 | 7.1e-5 | 9.5e-5 |
+  | 60 | 7.5e-6 | 1.2e-6 | 1.0e-5 |
+  | 80 | 2.9e-6 | 5.1e-7 | 6.5e-6 |
+  | 120 | 5.3e-8 | 1.6e-8 | 9.0e-7 |
+
+  From T₀ = 60 on, the rule picks p = 30 almost always, within a factor of
+  2 of the best fixed order. The holdout errors (1e-8 to 2e-6) understate the
+  real ones 10 to 100 times: 10 periods ahead is easier to predict than 220.
+  They rank orders, but don't certify a draw.
+- **Time** on `100x7`, one draw at SSJ's calibration, steady state given (ms):
+
+  | | Passes | Extrapolation | Total |
+  |---|---|---|---|
+  | Full algorithm, T = 300 | | | 32 |
+  | T₀ = 40 | 3.7 | 29 | 33 |
+  | T₀ = 60 | 5.6 | 39 | 44 |
+  | T₀ = 80 | 7.5 | 51 | 58 |
+  | T₀ = 120 | 11 | 111 | 122 |
+
+  The passes take time in proportion to T₀, as expected. The extrapolation
+  is small dense linear algebra in float64, which is slow on this GPU: an
+  SVD of the 15,600 × 53 embedding takes 14 ms, and each sweep needs two (for
+  the holdout and for the fit). Its cost does not grow with the grid, so on
+  `100x7` it loses to the full algorithm, while on `hd`, where the passes take
+  about 2 s, it would cost little. SVDs from the embedding's Gram matrix
+  halve it (33 ms in total at T₀ = 80), but they drop singular values below
+  1e-7 of the largest. That caps the order near 15 and leaves errors up to 4
+  times larger at T₀ = 120.
+- **Streamed, exact.** With T₀ small, the expectation vectors need no
+  compression: keep the T₀ − 1 of them, run the backward iteration in chunks
+  of at most 25 horizons, and multiply each chunk's distribution changes by
+  them at once. Neither Va's responses nor the distribution changes are kept
+  beyond a chunk, so memory is O(N (T₀ + 25)), and the computed block stays
+  exact. On `100x7` it matches the unstreamed algorithm to 5e-16 at T = 300
+  and takes the same time.
+- **The EGM step linearized once, the distribution change premultiplied.**
+  Both exact, both independent of the extrapolation:
+  - `jax.jvp` at every backward step recomputed the steady state's EGM step
+    (the endogenous grid, the `searchsorted` of the interpolation) only to
+    discard it. `jax.linearize` computes it once and keeps the brackets,
+    weights and slopes, so each step is the linear part only.
+  - E_k′ Γ ds = (Γ′E_k)′ ds, with Γ the change of tomorrow's distribution with
+    today's savings. Premultiplied expectation vectors Ẽ_(k+1) = Γ′E_k (and
+    Ẽ_0 = D, for A's own change) give F[t, s] = Ẽ_t′ ds_s for all t, s. That is
+    one gather per expectation vector instead of a float64 scatter-add per
+    horizon and input, and the backward iteration only has to produce ds.
+    Γ′1 = 0, so E needs no centring.
+
+  On `100x7`, at T = 300, this matches the streamed `jax.jvp` version to
+  6e-16, in 13 ms instead of 34. At T₀ = 80 the passes take 2.4 ms instead
+  of 8.9.
+- **`hd`**, one draw at SSJ's calibration, both changes, orders chosen,
+  against low-rank Jacobians of rank 200 (`reduced_basis_jacobians.py
+  --save-reference`). The streamed algorithm at T = 300 matches that
+  reference to 5.5e-12 (1.1e-11 in the response), so it is as good as exact.
+  Peak memory is that of the process so far, so it is about each row's own:
+
+  | | Jacobian error | Response error | Passes (ms) | Total (ms) | Peak memory (MB) |
+  |---|---|---|---|---|---|
+  | T₀ = 40 | 5.8e-4 | 1.6e-5 | 123 | 153 | 267 |
+  | T₀ = 60 | 5.1e-5 | 1.3e-6 | 200 | 237 | 345 |
+  | T₀ = 80 | 7.3e-6 | 7.6e-7 | 263 | 322 | 425 |
+  | T₀ = 120 | 3.2e-7 | 4.0e-8 | 401 | 508 | 600 |
+  | Streamed, T = 300 | 5.5e-12 | 1.1e-11 | | 1,470 | 1,280 |
+  | Streamed with `jax.jvp`, T = 300 | 5.5e-12 | 1.1e-11 | | 2,130 | 1,280 |
+  | Streamed with `jax.jvp`, T₀ = 80 | 7.3e-6 | 7.6e-7 | 461 | 514 | 481 |
+
+  At T = 300 the parts take (ms): premultiplied expectation vectors 171,
+  backward iteration 561, products Ẽ′ds 874 (by difference). The products,
+  2T²N multiply-adds in float64 (about 90 GFLOP), now dominate; at T₀ = 80
+  they are (80/300)² of that.
+
+  For comparison:
+  - low-rank Jacobians of rank 20: 1.79 s, 597 MB, response error 1.6e-5;
+  - pymamo's: about 2.0 s, 600 MB;
+  - the unstreamed algorithm: out of memory at T = 300, and 2.1 GB at
+    T₀ = 120.
+
+  At T₀ = 80, a draw is 5.6× faster than the low-rank one and 6× faster than
+  pymamo's, takes less memory, and is 20 times more accurate. At T₀ = 60 it
+  is 7.6× faster than the low-rank one, with an error of 1.3e-6. The exact
+  Jacobians at T = 300 now take 1.47 s. Errors are smaller than on the
+  coarser grids.
+- **For estimation.** With 200 observations, an error of 1e-5 in the
+  responses moves the log-likelihood by about 200 × 1e-5 = 2e-3 at most, as
+  much as the reduced steady state does. Truncating at T = 300 errs in the
+  same far entries: the response at lag 300 is still 2e-4 of its peak.
+  Choosing p per draw makes the likelihood jump slightly with θ, so gradient
+  samplers need p and T₀ fixed. Batched over draws, the small linear algebra
+  should vectorize well.
+- **Not done:** batches of draws, other draws on `hd`, the likelihood
+  pipeline with these Jacobians, and cheaper products at full T (float32,
+  or the low-rank compression on Ẽ). Long-anticipated news shocks lean on the far entries
+  and would want T₀ = 120.
+
 ## Open ideas
 
 - **Tolerances.** The steady state's are four orders of magnitude stricter
@@ -415,7 +667,9 @@ projections are Galerkin, so better conditioned, but at a far larger error.
   (2024), to measure how close it gets to BPOD.
 - **Reusing a basis across parameters,** as Bayer, Born and Luetticke do for
   estimation: a basis whose size depends on the parameters changes the shapes
-  of the linear system, which recompiles linearization and solve.
+  of the linear system, which recompiles linearization and solve. The
+  reduced-basis prototype (above) does this for the steady state and the
+  backward iteration; BPOD's bases could be taken across draws the same way.
 - **Determinacy beyond the winding number.** It is read off the middle
   column of H, so it assumes T is long enough for that column to be
   Toeplitz, and it does not flag unit roots (a determinant that nearly

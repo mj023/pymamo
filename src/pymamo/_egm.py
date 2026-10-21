@@ -131,6 +131,22 @@ class EGMKernel(AgentKernel):
         which needs prices."""
         return jnp.full(grid.shape, jnp.nan)
 
+    def policy_shape(self, grid: EGMGrid) -> tuple[int, ...]:
+        return grid.shape
+
+    def policy(self, grid: EGMGrid, period: AgentPeriod) -> Array:  # noqa: ARG002
+        """Savings, the post-decision state."""
+        return period.choices[self.post_decision_state]
+
+    def backward_from_policy(
+        self, grid: EGMGrid, external: Mapping, policy: Array
+    ) -> Array:
+        """Va of saving `policy`, by the envelope condition."""
+        prepared = self._prepare(grid, external)
+        return self._marginal_value(
+            grid, external, prepared, prepared.resources - policy
+        )
+
     # ----------------------------------------------------------------------------
     # One period
     # ----------------------------------------------------------------------------
@@ -308,10 +324,7 @@ class EGMKernel(AgentKernel):
     def _marginal_utility_at(
         self, external: Mapping
     ) -> Callable[[Array, Mapping], Array]:
-        def utility(c: Array, exogenous: Mapping) -> Array:
-            return _call(self._utility, {**external, **exogenous, self.action: c})
-
-        return jax.grad(utility)
+        return marginal_utility_at(self._utility, self.action, external)
 
     def _inverse_marginal_utility(
         self, grid: EGMGrid, external: Mapping, marginal_utility: Array
@@ -331,38 +344,7 @@ class EGMKernel(AgentKernel):
         return values.reshape(marginal_utility.shape)
 
     def _numeric_inverse(self, external: Mapping) -> Callable[[Array, Mapping], Array]:
-        """Newton's method on log u'(exp(y)) = log m, which is linear in y for
-        CRRA utility, followed by one corrector step: the iterations are not
-        differentiated, and the corrector gives the implicit derivative
-        dc/dm = 1 / u''(c) (as in pylcm)."""
-        marginal = self._marginal_utility_at(external)
-        fixed = self._marginal_utility_at(jax.lax.stop_gradient(external))
-
-        def inverse(m: Array, exogenous: Mapping) -> Array:
-            target = jnp.log(jax.lax.stop_gradient(m))
-            exogenous_fixed = jax.lax.stop_gradient(exogenous)
-
-            def log_marginal(y: Array) -> Array:
-                return jnp.log(fixed(jnp.exp(y), exogenous_fixed))
-
-            def not_done(state: tuple[Array, Array, Array]) -> Array:
-                _, change, it = state
-                return (change > 1e-14) & (it < _NEWTON_STEPS)  # noqa: PLR2004
-
-            def newton(state: tuple[Array, Array, Array]) -> tuple:
-                y, _, it = state
-                value, slope = jax.value_and_grad(log_marginal)(y)
-                step = jnp.clip((value - target) / slope, -5.0, 5.0)
-                return y - step, jnp.abs(step), it + 1
-
-            y, _, _ = jax.lax.while_loop(
-                not_done, newton, (jnp.zeros_like(target), jnp.inf, 0)
-            )
-            c = jax.lax.stop_gradient(jnp.exp(y))
-            value, slope = jax.value_and_grad(marginal)(c, exogenous)
-            return c - (value - m) / slope
-
-        return inverse
+        return numeric_inverse(self._utility, self.action, external)
 
     def _forward_map(
         self, grid: EGMGrid, period: AgentPeriod
@@ -386,6 +368,54 @@ class EGMKernel(AgentKernel):
         return forward
 
 
+def marginal_utility_at(
+    utility: Callable, action: str, external: Mapping
+) -> Callable[[Array, Mapping], Array]:
+    """u'(c) at one point, as a function of c and the exogenous states."""
+
+    def at(c: Array, exogenous: Mapping) -> Array:
+        return _call(utility, {**external, **exogenous, action: c})
+
+    return jax.grad(at)
+
+
+def numeric_inverse(
+    utility: Callable, action: str, external: Mapping
+) -> Callable[[Array, Mapping], Array]:
+    """Newton's method on log u'(exp(y)) = log m, which is linear in y for
+    CRRA utility, followed by one corrector step: the iterations are not
+    differentiated, and the corrector gives the implicit derivative
+    dc/dm = 1 / u''(c) (as in pylcm)."""
+    marginal = marginal_utility_at(utility, action, external)
+    fixed = marginal_utility_at(utility, action, jax.lax.stop_gradient(external))
+
+    def inverse(m: Array, exogenous: Mapping) -> Array:
+        target = jnp.log(jax.lax.stop_gradient(m))
+        exogenous_fixed = jax.lax.stop_gradient(exogenous)
+
+        def log_marginal(y: Array) -> Array:
+            return jnp.log(fixed(jnp.exp(y), exogenous_fixed))
+
+        def not_done(state: tuple[Array, Array, Array]) -> Array:
+            _, change, it = state
+            return (change > 1e-14) & (it < _NEWTON_STEPS)  # noqa: PLR2004
+
+        def newton(state: tuple[Array, Array, Array]) -> tuple:
+            y, _, it = state
+            value, slope = jax.value_and_grad(log_marginal)(y)
+            step = jnp.clip((value - target) / slope, -5.0, 5.0)
+            return y - step, jnp.abs(step), it + 1
+
+        y, _, _ = jax.lax.while_loop(
+            not_done, newton, (jnp.zeros_like(target), jnp.inf, 0)
+        )
+        c = jax.lax.stop_gradient(jnp.exp(y))
+        value, slope = jax.value_and_grad(marginal)(c, exogenous)
+        return c - (value - m) / slope
+
+    return inverse
+
+
 def _exogenous_points(grid: EGMGrid, shape: tuple[int, int]) -> dict[str, Array]:
     """Exogenous state values, broadcast to `shape` (..., n_z) and flattened."""
     return {
@@ -402,8 +432,3 @@ def _interpolate(x: Array, xp: Array, fp: Array) -> Array:
 
 def _call(fn: Callable, available: Mapping) -> Array:
     return fn(**{a: available[a] for a in dags.get_free_arguments(fn)})
-
-
-def make_kernel(agents: Agents) -> AgentKernel:
-    """The kernel for the block's solver."""
-    return EGMKernel(agents) if isinstance(agents.solver, EGM) else AgentKernel(agents)

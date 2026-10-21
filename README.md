@@ -62,6 +62,11 @@ solution.impulse_response("Z", 40)
 model.perfect_foresight(params, steady_state, innovations=[[1.0]])  # nonlinear
 ```
 
+Households with a liquid and an illiquid asset, and a cost of adjusting the illiquid
+one, are solved by the two-asset endogenous grid method of Auclert, Bardóczy, Rognlie
+and Straub (`pymamo.TwoAssetEGM`, with the roles named by a `pymamo.PortfolioMargin`).
+`examples/two_asset_hank.py` is their two-asset HANK economy.
+
 `examples/estimate_shocks.py` estimates the TFP process of a Krusell-Smith economy: a
 PyMC model, sampled by BlackJAX's sequential Monte Carlo with all particles batched on the
 GPU (`pixi run -e examples python examples/estimate_shocks.py`).

@@ -210,9 +210,34 @@ class AgentKernel:
     # One period
     # ----------------------------------------------------------------------------
 
+    def backward_shape(self, grid: AgentGrid) -> tuple[int, ...]:
+        """Shape of the backward variable: the grid's, (n_a, n_z)."""
+        return grid.shape
+
     def initial_backward(self, grid: AgentGrid) -> Array:
         """Starting value of the backward variable when nothing better is known."""
         return jnp.zeros(grid.shape)
+
+    # The coordinates a reduced steady state (`pymamo.steady_state`) works in:
+    # a policy from which one step rebuilds the backward variable. Grid search
+    # has no such policy and uses the value function itself.
+
+    def policy_shape(self, grid: AgentGrid) -> tuple[int, ...]:
+        return self.backward_shape(grid)
+
+    def policy(self, grid: AgentGrid, period: AgentPeriod) -> Array:  # noqa: ARG002
+        """The coordinates of the block's solution in a period: the value
+        function."""
+        return period.backward
+
+    def backward_from_policy(
+        self,
+        grid: AgentGrid,  # noqa: ARG002
+        external: Mapping,  # noqa: ARG002
+        policy: Array,
+    ) -> Array:
+        """The backward variable for which `policy` is the solution."""
+        return policy
 
     def evaluate(self, own: Mapping[str, Array], external: Mapping) -> dict:
         """All agent functions at the given states and actions (arrays of one
@@ -441,7 +466,12 @@ def stationary_distribution(
         # The Krylov solution can have entries of order -1e-15 where the mass is
         # zero; forward iteration keeps D non-negative from here.
         D = jnp.maximum(D, 0.0)
-        return _iterate_distribution(forward, D / D.sum(), tol=tol, max_iter=max_iter)
+        # BiCGStab can break down without notice (NaN), e.g. on the larger
+        # transitions of two-asset blocks; forward iteration from the initial
+        # guess still converges then.
+        usable = jnp.all(jnp.isfinite(D)) & (D.sum() > 0)
+        D = jnp.where(usable, D / jnp.where(usable, D.sum(), 1.0), D0)
+        return _iterate_distribution(forward, D, tol=tol, max_iter=max_iter)
 
     return jax.lax.custom_root(residual, initial, solve, _tangent_solve, has_aux=True)
 
